@@ -91,6 +91,9 @@ const ControlsMap s_wiimote_controls_map = {{
      ControlID::WIIMOTE_IR_X},
     {{WiimoteEmu::Wiimote::IR_GROUP, ControllerEmu::ReshapableInput::Y_INPUT_OVERRIDE},
      ControlID::WIIMOTE_IR_Y},
+    {{"Shake", "X"}, ControlID::WIIMOTE_SHAKE},
+    {{"Shake", "Y"}, ControlID::WIIMOTE_SHAKE},
+    {{"Shake", "Z"}, ControlID::WIIMOTE_SHAKE},
 }};
 
 const ControlsMap s_nunchuk_controls_map = {{
@@ -102,6 +105,9 @@ const ControlsMap s_nunchuk_controls_map = {{
      ControlID::NUNCHUK_STICK_X},
     {{WiimoteEmu::Nunchuk::STICK_GROUP, ControllerEmu::ReshapableInput::Y_INPUT_OVERRIDE},
      ControlID::NUNCHUK_STICK_Y},
+    {{"Shake", "X"}, ControlID::NUNCHUK_SHAKE},
+    {{"Shake", "Y"}, ControlID::NUNCHUK_SHAKE},
+    {{"Shake", "Z"}, ControlID::NUNCHUK_SHAKE},
 }};
 
 const ControlsMap s_classic_controls_map = {{

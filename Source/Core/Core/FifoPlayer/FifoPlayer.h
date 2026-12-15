@@ -92,6 +92,17 @@ struct AnalyzedFrameInfo
 
 void AnalyzeFifoFrames(FifoDataFile* file, std::vector<AnalyzedFrameInfo>& frame_info);
 
+// Primitive commands and vertices in each recorded frame, as Dolphin's own
+// opcode decoder sizes them. Reference counts for checking other GX decoders.
+struct FifoFramePrimitiveCounts
+{
+  u32 primitives = 0;
+  u64 vertices = 0;
+  u64 vertex_bytes = 0;
+  u32 efb_copies = 0;
+};
+std::vector<FifoFramePrimitiveCounts> CountFifoFramePrimitives(FifoDataFile* file);
+
 
 class FifoPlayer
 {

@@ -4,6 +4,7 @@
 #include "Core/HW/WiimoteEmu/Dynamics.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <optional>
 
@@ -80,9 +81,20 @@ Common::Quaternion ComplementaryFilter(const Common::Quaternion& gyroscope,
 }
 
 void EmulateShake(PositionalState* state, ControllerEmu::Shake* const shake_group,
-                  float time_elapsed)
+                  float time_elapsed, const ControllerEmu::InputOverrideFunction& override_func)
 {
-  auto target_position = shake_group->GetState() * float(shake_group->GetIntensity() / 2);
+  auto shake = shake_group->GetState();
+  if (override_func)
+  {
+    // Scripted input (automation, touch overlays) can shake along each axis.
+    static constexpr std::array<const char*, 3> axis_names = {"X", "Y", "Z"};
+    for (std::size_t i = 0; i != axis_names.size(); ++i)
+    {
+      if (const auto value = override_func(shake_group->name, axis_names[i], shake.data[i]))
+        shake.data[i] = float(*value);
+    }
+  }
+  auto target_position = shake * float(shake_group->GetIntensity() / 2);
   for (std::size_t i = 0; i != target_position.data.size(); ++i)
   {
     if (state->velocity.data[i] * std::copysign(1.f, target_position.data[i]) < 0 ||

@@ -149,3 +149,62 @@ void AnalyzeFifoFrames(FifoDataFile* file, std::vector<AnalyzedFrameInfo>& frame
 {
   FifoPlaybackAnalyzer::AnalyzeFrames(file, frame_info);
 }
+
+namespace
+{
+class PrimitiveCounter : public OpcodeDecoder::Callback
+{
+public:
+  explicit PrimitiveCounter(const u32* cpmem) : m_cpmem(cpmem) {}
+
+  OPCODE_CALLBACK(void OnXF(u16 address, u8 count, const u8* data)) {}
+  OPCODE_CALLBACK(void OnCP(u8 command, u32 value)) { GetCPState().LoadCPReg(command, value); }
+  OPCODE_CALLBACK(void OnBP(u8 command, u32 value))
+  {
+    if (command == BPMEM_TRIGGER_EFB_COPY)
+      ++counts.efb_copies;
+  }
+  OPCODE_CALLBACK(void OnIndexedLoad(CPArray array, u32 index, u16 address, u8 size)) {}
+  OPCODE_CALLBACK(void OnPrimitiveCommand(OpcodeDecoder::Primitive primitive, u8 vat,
+                                          u32 vertex_size, u16 num_vertices,
+                                          const u8* vertex_data))
+  {
+    ++counts.primitives;
+    counts.vertices += num_vertices;
+    counts.vertex_bytes += u64{vertex_size} * num_vertices;
+  }
+  OPCODE_CALLBACK(void OnDisplayList(u32 address, u32 size)) {}
+  OPCODE_CALLBACK(void OnNop(u32 count)) {}
+  OPCODE_CALLBACK(void OnUnknown(u8 opcode, const u8* data)) {}
+  OPCODE_CALLBACK(void OnCommand(const u8* data, u32 size)) {}
+  OPCODE_CALLBACK(CPState& GetCPState()) { return m_cpmem; }
+
+  FifoFramePrimitiveCounts counts;
+  CPState m_cpmem;
+};
+}  // namespace
+
+std::vector<FifoFramePrimitiveCounts> CountFifoFramePrimitives(FifoDataFile* file)
+{
+  // CP state carries across frames, as it does during playback; display lists
+  // are already inlined into the recorded stream.
+  PrimitiveCounter counter(file->GetCPMem());
+  std::vector<FifoFramePrimitiveCounts> result;
+  result.reserve(file->GetFrameCount());
+  for (u32 frame_no = 0; frame_no < file->GetFrameCount(); frame_no++)
+  {
+    const FifoFrameInfo& frame = file->GetFrame(frame_no);
+    counter.counts = {};
+    u32 offset = 0;
+    while (offset < frame.fifoData.size())
+    {
+      const u32 size = OpcodeDecoder::RunCommand(&frame.fifoData[offset],
+                                                 u32(frame.fifoData.size()) - offset, counter);
+      if (size == 0)
+        break;
+      offset += size;
+    }
+    result.push_back(counter.counts);
+  }
+  return result;
+}
