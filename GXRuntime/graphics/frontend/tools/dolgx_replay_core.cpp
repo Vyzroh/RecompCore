@@ -9,6 +9,7 @@
 // are the S13-S16 flip inventory, and every stubbed feature reports through
 // the gap counters printed at exit.
 
+#include "gxruntime/aurora_recomp/guest_memory.hpp"
 #include "dolgx_replay_pixels.hpp"
 
 #include "gxruntime/aurora_backend.h"
@@ -54,7 +55,7 @@ std::uint64_t fnv1a(const std::uint8_t* data, std::size_t size) {
 }
 
 struct CoreContext {
-  std::vector<std::uint8_t> mem1;
+  gxruntime::aurora_recomp::GuestMemory mem;
   unsigned long long submitted = 0;
   unsigned long long submit_rejected = 0;
 };
@@ -65,14 +66,16 @@ bool mem1_resolver(void* user, u32 address, u32 size,
   auto* ctx = static_cast<CoreContext*>(user);
   if (out == nullptr || size == 0u)
     return false;
-  const u32 physical = dol_gx_recomp_guest_to_physical(address);
-  if (physical >= ctx->mem1.size() || size > ctx->mem1.size() - physical)
+  u32 available = 0;
+  std::uint8_t* data =
+      ctx->mem.at(dol_gx_recomp_guest_to_physical(address), size, &available);
+  if (data == nullptr)
     return false;
   *out = {
-      .data = ctx->mem1.data() + physical,
+      .data = data,
       .address = address,
       .size = size,
-      .available = static_cast<u32>(ctx->mem1.size() - physical),
+      .available = available,
       .space = space,
       .resource = resource,
   };
@@ -159,9 +162,7 @@ int dolgx_replay_core_main(const char* trace_path,
   const trace::TraceHeader& header = reader.header();
 
   CoreContext ctx;
-  const std::uint32_t mem1_size =
-      header.mem1_size != 0u ? header.mem1_size : 0x01800000u;
-  ctx.mem1.assign(mem1_size, 0u);
+  ctx.mem.reset(header.mem1_size);
 
   const AuroraBackendConfig config = {
       .app_name = "dolgx_replay",
@@ -326,13 +327,13 @@ int dolgx_replay_core_main(const char* trace_path,
         fail("malformed MEM_UPDATE");
         break;
       }
-      const u32 physical = dol_gx_recomp_guest_to_physical(guest_addr);
-      if (physical >= ctx.mem1.size() ||
-          bytes.size() > ctx.mem1.size() - physical) {
-        fail("MEM_UPDATE outside MEM1");
+      std::uint8_t* dst = ctx.mem.at(dol_gx_recomp_guest_to_physical(guest_addr),
+                                     static_cast<u32>(bytes.size()));
+      if (dst == nullptr) {
+        fail("MEM_UPDATE outside guest RAM");
         break;
       }
-      std::memcpy(ctx.mem1.data() + physical, bytes.data(), bytes.size());
+      std::memcpy(dst, bytes.data(), bytes.size());
       break;
     }
     case trace::RecordKind::PresentStats: {

@@ -249,7 +249,7 @@ void test_two_frame_conversion(const char* dolt_path) {
   assert(cmp.frames_compared == 0u);
 }
 
-void test_exram_update_skipped(const char* dolt_path) {
+void test_mem2_update_kept(const char* dolt_path) {
   std::uint32_t cp[256];
   std::uint32_t xf_regs[88];
   snapshot_regs(cp, xf_regs);
@@ -257,7 +257,8 @@ void test_exram_update_skipped(const char* dolt_path) {
   std::vector<DffFrameSpec> frames(1u);
   frames[0].fifo = build_draw_fifo();
   frames[0].updates.push_back({0u, kArrayBase, vertex_array_bytes()});
-  frames[0].updates.push_back({0u, 0x10000040u, {0xAAu, 0xBBu}}); // EXRAM
+  frames[0].updates.push_back({0u, 0x10000040u, {0xAAu, 0xBBu}}); // MEM2
+  frames[0].updates.push_back({0u, 0x14000040u, {0xCCu}});        // past MEM2
 
   const std::vector<std::uint8_t> dff_bytes = build_dff(frames, cp, xf_regs);
   dff::ConvertStats stats;
@@ -265,7 +266,8 @@ void test_exram_update_skipped(const char* dolt_path) {
   assert(dff::convert(dff_bytes.data(), dff_bytes.size(), dolt_path,
                       dff::ConvertOptions{}, &stats, &error));
   assert(stats.skipped_exram_updates == 1u);
-  assert(stats.mem_updates == 1u);
+  assert(stats.mem2_updates == 1u);
+  assert(stats.mem_updates == 2u);
 
   trace::TraceReader reader;
   assert(reader.open(dolt_path));
@@ -303,7 +305,7 @@ int main() {
   const char* fixture_path = "dff2dolt_fixture.dolt";
   const char* exram_path = "dff2dolt_exram.dolt";
   test_two_frame_conversion(fixture_path);
-  test_exram_update_skipped(exram_path);
+  test_mem2_update_kept(exram_path);
   test_malformed_inputs();
   std::remove(fixture_path);
   std::remove(exram_path);

@@ -15,6 +15,7 @@
 // eventual core cutover will use, so a visual gap against a live hybrid run
 // is signal, not a defect of the harness.
 
+#include "gxruntime/aurora_recomp/guest_memory.hpp"
 #include "dolgx_replay_pixels.hpp"
 
 #include "gxruntime/aurora_backend.h"
@@ -57,18 +58,18 @@ constexpr std::uint64_t kFnvBasis = 1469598103934665603ull;
 constexpr std::uint64_t kFnvPrime = 1099511628211ull;
 
 struct PixelContext {
-  std::vector<std::uint8_t> mem1;
+  gxruntime::aurora_recomp::GuestMemory mem;
 };
 
 bool mem1_resolver(void* user, u32 address, u32 size, DolGuestAddressSpace,
                    DolGuestResourceKind, const void** data, u32* available) {
   auto* ctx = static_cast<PixelContext*>(user);
-  const u32 physical = dol_gx_recomp_guest_to_physical(address);
-  if (physical >= ctx->mem1.size())
-    return false;
   (void)size;
-  *data = ctx->mem1.data() + physical;
-  *available = static_cast<u32>(ctx->mem1.size() - physical);
+  std::uint8_t* ptr =
+      ctx->mem.at(dol_gx_recomp_guest_to_physical(address), 1u, available);
+  if (ptr == nullptr)
+    return false;
+  *data = ptr;
   return true;
 }
 
@@ -201,9 +202,7 @@ int dolgx_replay_pixels_main(const char* trace_path,
   const trace::TraceHeader& header = reader.header();
 
   PixelContext ctx;
-  const std::uint32_t mem1_size =
-      header.mem1_size != 0u ? header.mem1_size : 0x01800000u;
-  ctx.mem1.assign(mem1_size, 0u);
+  ctx.mem.reset(header.mem1_size);
   aurora_backend_set_guest_address_resolver(mem1_resolver, &ctx);
 
   // Fixed window geometry: the framebuffer size feeds the pixel hashes, so
@@ -347,13 +346,14 @@ int dolgx_replay_pixels_main(const char* trace_path,
         fail("malformed SET_ARRAY");
         break;
       }
-      const u32 physical = dol_gx_recomp_guest_to_physical(guest_addr);
-      if (physical >= ctx.mem1.size()) {
-        fail("SET_ARRAY outside MEM1");
+      u32 available = 0;
+      std::uint8_t* array = ctx.mem.at(
+          dol_gx_recomp_guest_to_physical(guest_addr), 1u, &available);
+      if (array == nullptr) {
+        fail("SET_ARRAY outside guest RAM");
         break;
       }
-      aurora_backend_set_array(kGxVaPos + attr, ctx.mem1.data() + physical,
-                               static_cast<u32>(ctx.mem1.size() - physical),
+      aurora_backend_set_array(kGxVaPos + attr, array, available,
                                static_cast<u8>(stride));
       break;
     }
@@ -364,13 +364,13 @@ int dolgx_replay_pixels_main(const char* trace_path,
         fail("malformed MEM_UPDATE");
         break;
       }
-      const u32 physical = dol_gx_recomp_guest_to_physical(guest_addr);
-      if (physical >= ctx.mem1.size() ||
-          bytes.size() > ctx.mem1.size() - physical) {
-        fail("MEM_UPDATE outside MEM1");
+      std::uint8_t* dst = ctx.mem.at(dol_gx_recomp_guest_to_physical(guest_addr),
+                                     static_cast<u32>(bytes.size()));
+      if (dst == nullptr) {
+        fail("MEM_UPDATE outside guest RAM");
         break;
       }
-      std::memcpy(ctx.mem1.data() + physical, bytes.data(), bytes.size());
+      std::memcpy(dst, bytes.data(), bytes.size());
       break;
     }
     case trace::RecordKind::PresentStats: {

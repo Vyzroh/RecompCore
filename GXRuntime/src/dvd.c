@@ -7,6 +7,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef _WIN32
+/* MSVC has no fseeko/off_t in standard C mode; use its 64-bit seek. */
+typedef long long gx_off_t;
+#define fseeko _fseeki64
+#else
+typedef off_t gx_off_t;
+#endif
+
 // GameCube disc header fields (big-endian, in the first sector).
 #define DISC_MAGIC_OFFSET 0x1Cu
 #define DISC_MAGIC        0xC2339F3Du
@@ -81,7 +89,7 @@ static bool load_from(const char* path) {
         fclose(f);
         return false;
     }
-    if (fseeko(f, (off_t)fst_off, SEEK_SET) != 0 ||
+    if (fseeko(f, (gx_off_t)fst_off, SEEK_SET) != 0 ||
         fread(fst, 1, fst_size, f) != fst_size) {
         free(fst);
         fclose(f);
@@ -221,7 +229,7 @@ void dvd_read_to_guest(CPUState* cpu, u32 guest_addr, u32 disc_off, u32 length) 
 
     if (dst) {
         size_t got = 0;
-        if (fseeko(g_iso, (off_t)disc_off, SEEK_SET) == 0)
+        if (fseeko(g_iso, (gx_off_t)disc_off, SEEK_SET) == 0)
             got = fread(dst, 1, length, g_iso);
         if (got < length)
             memset(dst + got, 0, length - got);  // zero-fill past image end
@@ -232,7 +240,7 @@ void dvd_read_to_guest(CPUState* cpu, u32 guest_addr, u32 disc_off, u32 length) 
     // external region (VM window, etc.) is honored. Not expected in practice.
     for (u32 k = 0; k < length; k++) {
         u8 b = 0;
-        if (fseeko(g_iso, (off_t)(disc_off + k), SEEK_SET) == 0)
+        if (fseeko(g_iso, (gx_off_t)(disc_off + k), SEEK_SET) == 0)
             (void)(fread(&b, 1, 1, g_iso) == 1);
         mem_write8(cpu, guest_addr + k, b);
     }

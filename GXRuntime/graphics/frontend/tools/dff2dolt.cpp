@@ -67,6 +67,9 @@ int main(int argc, char** argv) {
                static_cast<unsigned long long>(stats.mem_update_bytes),
                stats.preamble_bp_regs, stats.preamble_cp_regs,
                stats.preamble_xf_words, stats.preamble_xf_regs);
+  if (stats.mem2_updates != 0u)
+    std::fprintf(stderr, "dff2dolt: %u of the memory updates are MEM2\n",
+                 stats.mem2_updates);
   if (stats.skipped_exram_updates != 0u)
     std::fprintf(stderr, "dff2dolt: WARNING skipped %u EXRAM memory updates\n",
                  stats.skipped_exram_updates);

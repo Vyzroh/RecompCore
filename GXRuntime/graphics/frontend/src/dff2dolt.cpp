@@ -387,11 +387,16 @@ bool convert(const std::uint8_t* dff_bytes, std::size_t dff_size,
         pos = split;
       }
       if ((update.address & 0x10000000u) != 0u) {
-        // EXRAM (Wii); unreachable for GC titles but never silently misfile
-        // it into MEM1.
+        // MEM2 (Wii EXRAM). The replayers keep a MEM2 bank at physical
+        // 0x10000000, so record it at its real address; anything past the
+        // 64 MiB bank is still skipped rather than misfiled.
+        if ((update.address & 0x1FFFFFFFu) - 0x10000000u >= 0x04000000u) {
+          if (stats != nullptr)
+            ++stats->skipped_exram_updates;
+          continue;
+        }
         if (stats != nullptr)
-          ++stats->skipped_exram_updates;
-        continue;
+          ++stats->mem2_updates;
       }
       writer.mem_update(update.address,
                         dff.file_bytes() + update.data_offset,

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "gxruntime/aurora_recomp/guest_memory.hpp"
 #include "gxruntime/aurora_recomp/replay.hpp"
 
 #include "gxruntime/aurora_recomp/render_sink.hpp"
@@ -30,7 +31,7 @@ void fnv_u32(std::uint64_t& hash, std::uint32_t value) {
 }
 
 struct ReplayContext {
-  std::vector<std::uint8_t> mem1;
+  gxruntime::aurora_recomp::GuestMemory mem;
   RetailGxFrontend frontend;
   ConsumingAuroraRenderSink sink;
   std::uint64_t content_fnv = kFnvBasis;
@@ -43,14 +44,16 @@ bool mem1_resolver(void* user, u32 address, u32 size,
   auto* ctx = static_cast<ReplayContext*>(user);
   if (out == nullptr || size == 0u)
     return false;
-  const u32 physical = dol_gx_recomp_guest_to_physical(address);
-  if (physical >= ctx->mem1.size() || size > ctx->mem1.size() - physical)
+  u32 available = 0;
+  std::uint8_t* data =
+      ctx->mem.at(dol_gx_recomp_guest_to_physical(address), size, &available);
+  if (data == nullptr)
     return false;
   *out = {
-      .data = ctx->mem1.data() + physical,
+      .data = data,
       .address = address,
       .size = size,
-      .available = static_cast<u32>(ctx->mem1.size() - physical),
+      .available = available,
       .space = space,
       .resource = resource,
   };
@@ -106,9 +109,7 @@ ReplayResult replay_trace(trace::TraceReader& reader,
                           void* event_observer_user) {
   ReplayResult result;
   auto ctx = std::make_unique<ReplayContext>();
-  const std::uint32_t mem1_size =
-      reader.header().mem1_size != 0u ? reader.header().mem1_size : 0x01800000u;
-  ctx->mem1.assign(mem1_size, 0u);
+  ctx->mem.reset(reader.header().mem1_size);
 
   DolGuestAddressResolver resolver;
   dol_guest_address_resolver_init_callback(&resolver, mem1_resolver,
@@ -253,13 +254,13 @@ ReplayResult replay_trace(trace::TraceReader& reader,
         fail("malformed MEM_UPDATE");
         break;
       }
-      const u32 physical = dol_gx_recomp_guest_to_physical(guest_addr);
-      if (physical >= ctx->mem1.size() ||
-          bytes.size() > ctx->mem1.size() - physical) {
-        fail("MEM_UPDATE outside shadow MEM1");
+      std::uint8_t* dst = ctx->mem.at(dol_gx_recomp_guest_to_physical(guest_addr),
+                                     static_cast<u32>(bytes.size()));
+      if (dst == nullptr) {
+        fail("MEM_UPDATE outside guest RAM");
         break;
       }
-      std::memcpy(ctx->mem1.data() + physical, bytes.data(), bytes.size());
+      std::memcpy(dst, bytes.data(), bytes.size());
       break;
     }
     case trace::RecordKind::PresentStats: {

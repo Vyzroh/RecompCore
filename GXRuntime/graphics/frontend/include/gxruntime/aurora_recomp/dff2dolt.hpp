@@ -40,6 +40,7 @@ struct ConvertStats {
   std::uint32_t mem_updates = 0;
   std::uint64_t mem_update_bytes = 0;
   std::uint32_t skipped_exram_updates = 0; // GC titles should have none
+  std::uint32_t mem2_updates = 0;          // Wii MEM2 updates kept
   std::uint32_t preamble_bp_regs = 0;
   std::uint32_t preamble_cp_regs = 0;
   std::uint32_t preamble_xf_words = 0; // XF memory words written (4096)
