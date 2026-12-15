@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdio>
+
 #include "../internal.hpp"
 #include "../webgpu/gpu.hpp"
 
@@ -152,6 +154,7 @@ private:
       m_owned = true;
     } else if (size > m_capacity) {
       if (!m_owned) {
+        std::fprintf(stderr, "[aurora] staging buffer full: need %zu bytes, capacity %zu\n", size, m_capacity);
         abort();
       }
       // Exponential expansion to avoid O(n^2) time complexity.
@@ -172,14 +175,14 @@ private:
 
 namespace aurora::gfx {
 inline constexpr bool UseTextureBuffer = true;
-inline constexpr uint64_t UniformBufferSize = 25165824;  // 24mb
+inline constexpr uint64_t UniformBufferSize = 134217728;  // 128mb (an SMG2 hub frame needs about 50mb)
 // Vertex/index raised from 3mb/1mb: a full gameplay scene through gxcore --core
 // (Dolphin-ported core, triangle-list expansion) exceeds the menu-scale sizes
 // the live SDK path used. Per-frame staging; costs ~staging_count * delta RAM.
-inline constexpr uint64_t VertexBufferSize = 12582912;   // 12mb
-inline constexpr uint64_t IndexBufferSize = 8388608;     // 8mb
-inline constexpr uint64_t StorageBufferSize = 8388608;   // 8mb
-inline constexpr uint64_t TextureUploadSize = 25165824;  // 24mb
+inline constexpr uint64_t VertexBufferSize = 33554432;   // 32mb
+inline constexpr uint64_t IndexBufferSize = 33554432;     // 32mb
+inline constexpr uint64_t StorageBufferSize = 33554432;   // 32mb
+inline constexpr uint64_t TextureUploadSize = 50331648;  // 48mb
 
 extern AuroraStats g_stats;
 extern uint32_t g_drawCallCount;

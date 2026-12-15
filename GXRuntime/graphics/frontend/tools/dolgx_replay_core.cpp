@@ -24,6 +24,14 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#ifdef _WIN32
+// POSIX environment calls used below.
+static inline int setenv(const char* name, const char* value, int overwrite) {
+  if (!overwrite && std::getenv(name)) return 0;
+  return _putenv_s(name, value);
+}
+static inline int unsetenv(const char* name) { return _putenv_s(name, ""); }
+#endif
 #include <cstring>
 #include <fstream>
 #include <span>

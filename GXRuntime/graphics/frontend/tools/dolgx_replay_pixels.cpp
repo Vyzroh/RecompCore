@@ -26,9 +26,18 @@
 #include <dolphin/gx.h>
 
 #include <algorithm>
+#include <exception>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#ifdef _WIN32
+// POSIX environment calls used below.
+static inline int setenv(const char* name, const char* value, int overwrite) {
+  if (!overwrite && std::getenv(name)) return 0;
+  return _putenv_s(name, value);
+}
+static inline int unsetenv(const char* name) { return _putenv_s(name, ""); }
+#endif
 #include <cstring>
 #include <fstream>
 #include <span>
@@ -178,10 +187,29 @@ bool dolgx_replay_write_png(const std::string& path, const std::uint8_t* rgba,
   return static_cast<bool>(out);
 }
 
+#ifdef _WIN32
+#include <csignal>
+static void dolgx_diag_invalid_parameter(const wchar_t* expr, const wchar_t* func, const wchar_t* file,
+                                         unsigned line, uintptr_t) {
+  std::fwprintf(stderr, L"[pixels] invalid parameter: %ls in %ls (%ls:%u)\n", expr ? expr : L"?",
+                func ? func : L"?", file ? file : L"?", line);
+  std::fflush(stderr);
+}
+static void dolgx_diag_abort(int) {
+  std::fprintf(stderr, "[pixels] abort() called\n");
+  std::fflush(stderr);
+}
+#endif
 int dolgx_replay_pixels_main(const char* trace_path,
                              const PixelReplayOptions& options) {
   // Deterministic pixels need every draw's pipeline ready at encode time
   // (an explicit AURORA_SYNC_PIPELINES=0 wins, for experiments).
+#ifdef _WIN32
+  if (std::getenv("DOLGX_LOG_RECORDS")) {
+    _set_invalid_parameter_handler(dolgx_diag_invalid_parameter);
+    std::signal(SIGABRT, dolgx_diag_abort);
+  }
+#endif
   setenv("AURORA_SYNC_PIPELINES", "1", 0);
   // The backend arms its recorder/shadow from these; a replay must never
   // re-record or shadow-decode.
@@ -194,6 +222,7 @@ int dolgx_replay_pixels_main(const char* trace_path,
   // golden stays stable; the gxcore pixel path is gated by --core double-replay.
   setenv("DOL_GX_CORE", "0", 1);
 
+  if (std::getenv("DOLGX_LOG")) { std::fprintf(stderr, "[pixels] start\n"); std::fflush(stderr); }
   trace::TraceReader reader;
   if (!reader.open(trace_path)) {
     std::fprintf(stderr, "dolgx_replay: cannot open trace %s\n", trace_path);
@@ -216,10 +245,11 @@ int dolgx_replay_pixels_main(const char* trace_path,
       .window_height = 768,
       .vsync = false,
       .allow_texture_dumps = false,
-      .info_logging = false,
-      .graphics_logging = false,
+      .info_logging = std::getenv("DOLGX_LOG") != nullptr,
+      .graphics_logging = std::getenv("DOLGX_LOG") != nullptr,
       .force_untextured = false,
   };
+  if (std::getenv("DOLGX_LOG")) { std::fprintf(stderr, "[pixels] init aurora\n"); std::fflush(stderr); }
   char arg0[] = "dolgx_replay";
   char* fake_argv[] = {arg0, nullptr};
   if (!dol_aurora_initialize(1, fake_argv, &config)) {
@@ -234,10 +264,12 @@ int dolgx_replay_pixels_main(const char* trace_path,
   // (tevStages[tevStageCount - 1] with count 0 was a live crash). GXInit
   // leaves genMode/VCD/VAT behind the SDK dirty flags that only flush on an
   // SDK draw, so flush explicitly.
+  if (std::getenv("DOLGX_LOG")) { std::fprintf(stderr, "[pixels] aurora up\n"); std::fflush(stderr); }
   static std::vector<std::uint8_t> gx_fifo(64u * 1024u);
   GXInit(gx_fifo.data(), static_cast<u32>(gx_fifo.size()));
   GXFlush();
 
+  if (std::getenv("DOLGX_LOG")) { std::fprintf(stderr, "[pixels] gxinit done\n"); std::fflush(stderr); }
   std::vector<std::string> lines;
   std::uint32_t current_frame = 0;
   bool frame_open = false;
@@ -261,10 +293,19 @@ int dolgx_replay_pixels_main(const char* trace_path,
   // Backend-recorded traces close every frame at PRESENT_STATS; converted
   // Dolphin traces (dff2dolt) have no stats records and close at the next
   // FRAME_BEGIN / end-of-trace instead.
+  const bool trace_records = std::getenv("DOLGX_LOG_RECORDS") != nullptr;
   auto present_and_capture = [&]() {
     frame_open = false;
+    if (trace_records) { std::fprintf(stderr, "[pixels] request readback\n"); }
     aurora_request_framebuffer_readback();
-    aurora_backend_present();
+    if (trace_records) { std::fprintf(stderr, "[pixels] present\n"); }
+    try {
+      aurora_backend_present();
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "[pixels] present threw: %s\n", e.what());
+      throw;
+    }
+    if (trace_records) { std::fprintf(stderr, "[pixels] presented\n"); }
     const std::uint8_t* rgba = nullptr;
     u32 width = 0;
     u32 height = 0;
@@ -281,6 +322,7 @@ int dolgx_replay_pixels_main(const char* trace_path,
       fail("EFB readback never completed");
       return;
     }
+    if (trace_records) { std::fprintf(stderr, "[pixels] got pixels\n"); }
     const std::uint64_t hash =
         fnv1a(rgba, static_cast<std::size_t>(width) * height * 4u);
     char line[96];
@@ -303,6 +345,9 @@ int dolgx_replay_pixels_main(const char* trace_path,
   trace::RecordView record;
   while (ok && reader.next(record)) {
     ++record_index;
+    if (trace_records)
+      std::fprintf(stderr, "[pixels] record %llu kind %u\n", record_index,
+                   static_cast<unsigned>(record.kind));
     switch (record.kind) {
     case trace::RecordKind::FrameBegin: {
       std::uint32_t frame_index = 0;
