@@ -172,6 +172,10 @@ private:
   static void SetupMSR(Core::System& system);
   static void SetupHID(PowerPC::PowerPCState& ppc_state, bool is_wii);
   static void SetupBAT(Core::System& system, bool is_wii);
+  static bool
+  RunNativeWiiApploader(Core::System& system, const Core::CPUThreadGuard& guard,
+                        const DiscIO::VolumeDisc& volume,
+                        const std::vector<DiscIO::Riivolution::Patch>& riivolution_patches);
   static bool RunApploader(Core::System& system, const Core::CPUThreadGuard& guard, bool is_wii,
                            const DiscIO::VolumeDisc& volume,
                            const std::vector<DiscIO::Riivolution::Patch>& riivolution_patches);

@@ -24,7 +24,9 @@
 #include "Core/Host.h"
 #include "Core/PowerPC/CPUCoreBase.h"
 #include "Core/PowerPC/GDBStub.h"
+#ifndef RECOMPCORE_NATIVE_ONLY
 #include "Core/PowerPC/Interpreter/Interpreter.h"
+#endif
 #include "Core/PowerPC/JitInterface.h"
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PPCSymbolDB.h"
@@ -200,6 +202,10 @@ void PowerPCManager::ResetRegisters()
 
 void PowerPCManager::InitializeCPUCore(CPUCore cpu_core)
 {
+#ifdef RECOMPCORE_NATIVE_ONLY
+  m_cpu_core_base = m_system.GetJitInterface().InitJitCore(CPUCore::StaticRecomp);
+  m_mode = CoreMode::JIT;
+#else
   // We initialize the interpreter because
   // it is used on boot and code window independently.
   auto& interpreter = m_system.GetInterpreter();
@@ -223,11 +229,15 @@ void PowerPCManager::InitializeCPUCore(CPUCore cpu_core)
   }
 
   m_mode = m_cpu_core_base == &interpreter ? CoreMode::Interpreter : CoreMode::JIT;
+#endif
 }
 
 std::span<const CPUCore> AvailableCPUCores()
 {
   static constexpr auto cpu_cores = {
+#ifdef RECOMPCORE_NATIVE_ONLY
+      CPUCore::StaticRecomp,
+#else
 #ifdef _M_X86_64
       CPUCore::JIT64,
 #elif defined(_M_ARM_64)
@@ -236,6 +246,7 @@ std::span<const CPUCore> AvailableCPUCores()
       CPUCore::CachedInterpreter,
       CPUCore::Interpreter,
       CPUCore::StaticRecomp,
+#endif
   };
 
   return cpu_cores;
@@ -243,7 +254,9 @@ std::span<const CPUCore> AvailableCPUCores()
 
 CPUCore DefaultCPUCore()
 {
-#ifdef _M_X86_64
+#ifdef RECOMPCORE_NATIVE_ONLY
+  return CPUCore::StaticRecomp;
+#elif defined(_M_X86_64)
   return CPUCore::JIT64;
 #elif defined(_M_ARM_64)
   return CPUCore::JITARM64;
@@ -317,7 +330,9 @@ void PowerPCManager::Shutdown()
   CPUThreadConfigCallback::RemoveConfigChangedCallback(m_registered_config_callback_id);
   InjectExternalCPUCore(nullptr);
   m_system.GetJitInterface().Shutdown();
+#ifndef RECOMPCORE_NATIVE_ONLY
   m_system.GetInterpreter().Shutdown();
+#endif
   m_cpu_core_base = nullptr;
 }
 
@@ -328,6 +343,9 @@ CoreMode PowerPCManager::GetMode() const
 
 void PowerPCManager::ApplyMode()
 {
+#ifdef RECOMPCORE_NATIVE_ONLY
+  m_cpu_core_base = m_system.GetJitInterface().GetCore();
+#else
   auto& interpreter = m_system.GetInterpreter();
 
   switch (m_mode)
@@ -343,6 +361,7 @@ void PowerPCManager::ApplyMode()
       m_cpu_core_base = &interpreter;
     break;
   }
+#endif
 }
 
 void PowerPCManager::SetMode(CoreMode new_mode)

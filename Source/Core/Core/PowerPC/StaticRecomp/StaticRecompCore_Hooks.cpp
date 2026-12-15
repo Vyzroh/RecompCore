@@ -6,7 +6,9 @@
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PowerPC.h"
 #include "Core/PowerPC/JitInterface.h"
+#ifndef RECOMPCORE_NATIVE_ONLY
 #include "Core/PowerPC/Interpreter/Interpreter.h"
+#endif
 #include "Core/PowerPC/StaticRecomp/StaticRecompLockstep.h"
 #include "Core/HW/GPFifo.h"
 #include "Core/HW/SystemTimers.h"
@@ -191,6 +193,7 @@ u32 StaticRecompCore::HookSPRRead(CPUState* cpu, u16 spr, u32 cia)
   switch (spr)
   {
   case SPR_DEC:
+    core->FlushGuestCycles();
     if ((ppc.spr[SPR_DEC] & 0x80000000u) == 0)
       ppc.spr[SPR_DEC] = core->m_system.GetSystemTimers().GetFakeDecrementer();
     break;
@@ -227,6 +230,13 @@ void StaticRecompCore::HookSPRWrite(CPUState* cpu, u16 spr, u32 value, u32 cia)
     return;
   }
 
+  // Replaying this write on the lockstep shadow would issue it twice.
+  if (core->m_lockstep_verifier->m_ls_journaling)
+    core->m_lockstep_verifier->m_ls_fallback_seen = true;
+
+  if (spr == SPR_DEC || spr == SPR_TL_W || spr == SPR_TU_W)
+    core->FlushGuestCycles();
+
   const u32 old_value = ppc.spr[spr];
   ppc.spr[spr] = value;
 
@@ -249,6 +259,7 @@ void StaticRecompCore::HookSPRWrite(CPUState* cpu, u16 spr, u32 value, u32 cia)
     {
       HID0(ppc).ICFI = 0;
       ppc.iCache.Reset(system.GetJitInterface());
+      core->InvalidateAllChunks();
     }
     return;
   }
@@ -367,6 +378,7 @@ void StaticRecompCore::HookInstructionFallback(CPUState* cpu, u32 raw, u32 cia)
   auto* core = static_cast<StaticRecompCore*>(cpu->external_user_data);
   cia = core->TranslateRelAddress(cia);
   ++core->m_hook_fallback_instructions;
+  core->m_stats.RecordInstructionFallback(raw, cia);
 
   // Lockstep: a block that fell back to the interpreter for an unmodeled
   // instruction (DMA mtspr, cache op, ...) performed side effects not captured
@@ -405,6 +417,10 @@ void StaticRecompCore::HookInstructionFallback(CPUState* cpu, u32 raw, u32 cia)
     }
   }
 
+#ifdef RECOMPCORE_NATIVE_ONLY
+  core->m_pending_stop = true;
+  core->m_pending_stop_pc = cia;
+#else
   // The recompiled segment resumes via the dispatcher at the PC this leaves
   // behind, so this must execute exactly the instruction at cia via
   // Dolphin's interpreter and hand the register state back.
@@ -413,4 +429,5 @@ void StaticRecompCore::HookInstructionFallback(CPUState* cpu, u32 raw, u32 cia)
   ppc.npc = cia + 4;
   ppc.downcount -= system.GetInterpreter().SingleStepInner();
   core->SyncIn();
+#endif
 }

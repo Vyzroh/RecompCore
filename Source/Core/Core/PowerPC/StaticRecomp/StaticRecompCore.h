@@ -3,6 +3,9 @@
 
 #pragma once
 
+#include <atomic>
+#include <thread>
+
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -14,6 +17,7 @@
 #include "Core/PowerPC/JitCommon/JitCache.h"
 #include "Core/PowerPC/StaticRecomp/StaticRecompABI.h"
 #include "Core/PowerPC/StaticRecomp/StaticRecompModuleSource.h"
+#include "Core/PowerPC/StaticRecomp/StaticRecompStats.h"
 
 namespace Core
 {
@@ -122,8 +126,26 @@ private:
   };
 
   void OnICacheInvalidate(u32 address, u32 length);
+  void InvalidateAllChunks();
   int ChunkIndexOf(u32 address);
   bool IsForcedFallbackAddress(u32 address) const;
+  StaticRecompStats::Reason ClassifyUndispatchable(u32 address);
+  void RunFallbackJit(StaticRecompStats::Reason reason);
+  // No fallback allowed and no native code for this PC: report and stop.
+  void StopUncovered(StaticRecompStats::Reason reason, u32 address);
+  // Real mode (MSR.IR=0) fetches by physical address, while the module is
+  // linked at the cached mirror. Map between the two views.
+  u32 ModuleAddress(u32 address, u32 msr) const
+  {
+    return (msr & 0x20u) == 0 && address < m_guest.ram_size ? address | 0x80000000u : address;
+  }
+  u32 FetchAddress(u32 address, u32 msr) const
+  {
+    return (msr & 0x20u) == 0 && address - 0x80000000u < m_guest.ram_size ?
+               address - 0x80000000u :
+               address;
+  }
+  void WriteStatsReport() const;
   bool ChunkContainsHostCall(u32 index) const;
   void VerifyChunk(u32 index);
   bool ResolveNativeAddress(u32 runtime_address, u32* linked_address, u32* rel_section_index);
@@ -138,6 +160,10 @@ private:
   void SyncIn();   // Dolphin PowerPCState -> m_guest
   void SyncOut();  // m_guest -> Dolphin PowerPCState
   void AdvanceGuestTimebase(u64 cpu_cycles);
+  // Hand the cycles charged so far in this dispatch to Dolphin, for hooks that
+  // read or set timers. m_guest.downcount keeps counting: generated loops use
+  // it as their budget.
+  void FlushGuestCycles();
 
   // CPUState hooks (module -> chassis environment). `cpu->external_user_data`
   // is the StaticRecompCore*.
@@ -169,11 +195,21 @@ private:
   bool m_host_call_passthrough = false;
   std::unique_ptr<JitBase> m_fallback_jit;
 
+  StaticRecompStats m_stats;
   u64 m_native_dispatches = 0;
+  // STATICRECOMP_WATCHDOG: report the guest state when no dispatch finishes
+  // for a few seconds (a native loop that never returns to the host).
+  std::thread m_watchdog;
+  std::atomic<bool> m_watchdog_stop{false};
   u64 m_fallback_steps = 0;
   u64 m_native_exceptions = 0;
   u64 m_hook_fallback_instructions = 0;
   u64 m_timebase_cycle_remainder = 0;
+  s64 m_flushed_cycles = 0;  // part of -m_guest.downcount already in ppc.downcount
+  bool m_allow_fallback = true;
+  // Set by a hook that met an instruction only an emulator could run.
+  bool m_pending_stop = false;
+  u32 m_pending_stop_pc = 0;
   std::unordered_map<u32, u64> m_dispatch_samples;
   u64 m_bursts = 0;          // SyncIn..SyncOut native runs (diagnostic)
   u64 m_charged_cycles = 0;  // cycles flushed from module charges (diagnostic)

@@ -5,9 +5,14 @@
 #include "Core/System.h"
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/JitInterface.h"
+#include "Common/FileUtil.h"
+#include "Common/IOFile.h"
 #include "Common/Logging/Log.h"
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <fmt/format.h>
 
 namespace
 {
@@ -319,6 +324,21 @@ void StaticRecompCore::VerifyChunk(u32 index)
   {
     m_chunk_state[index] = CHUNK_FAILED;
     ++m_failed_chunks;
+    m_stats.RecordSmcFailure({chunk.start, chunk.end, m_system.GetPPCState().pc,
+                              m_effective_chunk_hashes[index], hash, 1});
+    // Diffing a failed chunk needs the bytes as they are now; the module only
+    // carries hashes. Opt-in, because this writes guest code to disk.
+    if (const char* dump_dir = std::getenv("STATICRECOMP_SMC_DUMP_DIR"); dump_dir && *dump_dir)
+    {
+      const std::string dump_path =
+          fmt::format("{}/smc_{:08X}_{:016X}.bin", dump_dir, chunk.start, hash);
+      if (!File::Exists(dump_path))
+      {
+        File::IOFile dump(dump_path, "wb");
+        if (!dump.WriteBytes(bytes, length))
+          ERROR_LOG_FMT(POWERPC, "StaticRecomp: cannot write '{}'", dump_path);
+      }
+    }
     std::fprintf(stderr,
                  "[staticrecomp] SMC: chunk [0x%08X,0x%08X) hash mismatch; interpreter until "
                  "next invalidation (%u failed)\n",
@@ -330,6 +350,15 @@ void StaticRecompCore::VerifyChunk(u32 index)
   }
 }
 
+void StaticRecompCore::InvalidateAllChunks()
+{
+  if (!m_module_active)
+    return;
+  std::fill(m_chunk_state.begin(), m_chunk_state.end(), CHUNK_UNVERIFIED);
+  m_failed_chunks = 0;
+  ++m_reverify_events;
+}
+
 void StaticRecompCore::OnICacheInvalidate(u32 address, u32 length)
 {
   if (m_fallback_jit)
@@ -339,6 +368,9 @@ void StaticRecompCore::OnICacheInvalidate(u32 address, u32 length)
 
   if (!m_module_active || length == 0)
     return;
+  // Real-mode code passes physical addresses; chunks are listed at 0x8xxxxxxx.
+  if (address < m_guest.ram_size)
+    address |= 0x80000000u;
   u32 linked_address = address;
   ResolveNativeAddress(address, &linked_address, nullptr);
   address = linked_address;

@@ -177,7 +177,9 @@ public:
   GeometryShaderManager& GetGeometryShaderManager() const;
   GPFifo::GPFifoManager& GetGPFifo() const;
   HSP::HSPManager& GetHSP() const;
+#ifndef RECOMPCORE_NATIVE_ONLY
   Interpreter& GetInterpreter() const;
+#endif
   JitInterface& GetJitInterface() const;
   IOS::HLE::USB::SkylanderPortal& GetSkylanderPortal() const;
   IOS::HLE::USB::InfinityBase& GetInfinityBase() const;

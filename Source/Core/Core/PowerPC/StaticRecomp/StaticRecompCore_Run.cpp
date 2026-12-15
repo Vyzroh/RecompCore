@@ -4,17 +4,25 @@
 #include "Core/PowerPC/StaticRecomp/StaticRecompCore.h"
 #include "Core/System.h"
 #include "Core/PowerPC/PowerPC.h"
+#ifndef RECOMPCORE_NATIVE_ONLY
 #include "Core/PowerPC/Interpreter/Interpreter.h"
+#endif
 #include "Core/PowerPC/StaticRecomp/StaticRecompLockstep.h"
 #include "Core/CoreTiming.h"
+#include "Core/Host.h"
 #include "Core/HW/CPU.h"
 #include "Core/Config/MainSettings.h"
 #include "Core/Config/ConfigManager.h"
 #include "Core/HW/SystemTimers.h"
 
+#include <fmt/format.h>
+
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+
+extern std::string g_static_recomp_stop_message;
 
 namespace
 {
@@ -53,7 +61,9 @@ void StaticRecompCore::Run()
   auto& core_timing = m_system.GetCoreTiming();
   auto& power_pc = m_system.GetPowerPC();
   auto& ppc = power_pc.GetPPCState();
+#ifndef RECOMPCORE_NATIVE_ONLY
   auto& interpreter = m_system.GetInterpreter();
+#endif
   auto& memory = m_system.GetMemory();
   const CPU::State* state_ptr = m_system.GetCPU().GetStatePtr();
   FilePtr dispatch_trace = OpenDispatchTrace();
@@ -111,9 +121,14 @@ void StaticRecompCore::Run()
   };
   m_module_active = m_module && (initial_game_id.empty() || initial_game_id == m_module->game_id);
 
+  if (!m_module_active && !m_allow_fallback)
+  {
+    StopUncovered(StaticRecompStats::Reason::ModuleInactive, ppc.pc);
+    return;
+  }
   if (!m_module_active && m_fallback_jit && !m_guest.host_call)
   {
-    m_fallback_jit->Run();
+    RunFallbackJit(StaticRecompStats::Reason::ModuleInactive);
     return;
   }
 
@@ -127,9 +142,11 @@ void StaticRecompCore::Run()
     {
       // MSR.FP needs no gate here: generated FPU instructions raise the
       // FP-unavailable exception themselves (ppc_fp_available).
-      if (m_module_active && DispatchableAt(ppc.pc) &&
-          !(m_guest.host_call && IsHostCallAddress(ppc.pc)))
+      if (m_module_active && DispatchableAt(ModuleAddress(ppc.pc, ppc.msr.Hex)) &&
+          (!(m_guest.host_call && IsHostCallAddress(ppc.pc)) ||
+           (!m_allow_fallback && m_host_call_passthrough && m_host_call_passthrough_pc == ppc.pc)))
       {
+        m_host_call_passthrough = false;
         SyncIn();
         ++m_bursts;
         do
@@ -142,7 +159,9 @@ void StaticRecompCore::Run()
                          static_cast<unsigned long long>(m_guest.timebase), ppc.downcount);
             std::fflush(dispatch_trace.get());
           }
-          const bool do_ls = lockstep_enabled && m_lockstep_verifier->ShouldCheck(m_guest.pc);
+          // The verifier replays through translated fetches, so skip real mode.
+          const bool do_ls = lockstep_enabled && (m_guest.msr & 0x20u) != 0 &&
+                             m_lockstep_verifier->ShouldCheck(m_guest.pc);
           if (do_ls)
           {
             m_lockstep_verifier->Prepare(m_guest);
@@ -158,6 +177,7 @@ void StaticRecompCore::Run()
           m_module->dispatch(&m_guest, linked_dispatch_address);
           if (m_has_rel_modules)
             m_guest.pc = TranslateRelAddress(m_guest.pc);
+          m_guest.pc = ModuleAddress(m_guest.pc, m_guest.msr);
           ++m_native_dispatches;
 
           if (do_ls)
@@ -172,14 +192,11 @@ void StaticRecompCore::Run()
           // dispatcher back-edge timing check — CoreTiming regains control
           // with at least CachedInterpreter's per-block frequency, so
           // external-interrupt latency matches stock.
-          const s64 charge = -m_guest.downcount;
+          if (m_guest.downcount >= 0 && m_flushed_cycles == 0)
+            m_guest.downcount = -1;
+          FlushGuestCycles();
           m_guest.downcount = 0;
-          const u64 effective_charge = static_cast<u64>(charge > 0 ? charge : 1);
-          ppc.downcount -= static_cast<int>(effective_charge);
-          m_charged_cycles += effective_charge;
-          const u64 total_cycles = m_timebase_cycle_remainder + effective_charge;
-          m_guest.timebase += total_cycles / SystemTimers::TIMER_RATIO;
-          m_timebase_cycle_remainder = total_cycles % SystemTimers::TIMER_RATIO;
+          m_flushed_cycles = 0;
 
           // Idle loop skipping for configured target loops (e.g. Wii Menu OSIdleThread)
           if (m_guest.pc == m_idle_pc && m_idle_pc != 0)
@@ -197,6 +214,17 @@ void StaticRecompCore::Run()
             m_guest.exception = 0;
             m_guest.program_exception = 0;
             ++m_native_exceptions;
+            // Enter the handler from a full sync, as Dolphin's own cores end a
+            // block on an exception. Running the floating-point unavailable
+            // handler (0x800) straight on inside the burst hangs the game at
+            // its first frames; the root cause is not yet isolated.
+            break;
+          }
+          if (m_pending_stop)
+          {
+            SyncOut();
+            StopUncovered(StaticRecompStats::Reason::UnknownInstruction, m_pending_stop_pc);
+            return;
           }
           if ((ppc.Exceptions & SYNC_EXCEPTION_MASK) != 0)
             break;  // Hook-raised synchronous exception: deliver via Dolphin below.
@@ -215,8 +243,10 @@ void StaticRecompCore::Run()
       }
       else
       {
+        StaticRecompStats::Reason reason = ClassifyUndispatchable(ppc.pc);
         if (m_guest.host_call && IsHostCallAddress(ppc.pc))
         {
+          reason = StaticRecompStats::Reason::HostCallPassthrough;
           SyncIn();
           bool handled = m_guest.host_call(&m_guest, m_guest.pc);
           if (!handled && m_guest.pc < m_guest.ram_size)
@@ -234,43 +264,110 @@ void StaticRecompCore::Run()
             continue;
           }
           SyncOut();
-          if (m_fallback_jit)
-          {
-            m_host_call_passthrough_pc = ppc.pc;
-            m_host_call_passthrough = true;
-          }
+          m_host_call_passthrough_pc = ppc.pc;
+          m_host_call_passthrough = true;
+          // Without a fallback the original code runs natively on the next pass.
+          if (!m_allow_fallback && m_module_active &&
+              DispatchableAt(ModuleAddress(ppc.pc, ppc.msr.Hex)))
+            continue;
         }
+        if (!m_allow_fallback)
+        {
+          StopUncovered(reason, ppc.pc);
+          return;
+        }
+#ifndef RECOMPCORE_NATIVE_ONLY
         // SingleStepInner delivers synchronous exceptions itself; external
         // interrupts are delivered at slice start, as in Interpreter::Run.
         if (m_module_active && IsForcedFallbackAddress(ppc.pc))
         {
+          m_stats.RecordInterpreterStep(reason, ppc.pc);
           ppc.downcount -= interpreter.SingleStepInner();
           ++m_fallback_steps;
         }
         else if (m_fallback_jit)
         {
-          m_fallback_jit->Run();
+          RunFallbackJit(reason);
         }
         else
         {
           do
           {
+            m_stats.RecordInterpreterStep(reason, ppc.pc);
             ppc.downcount -= interpreter.SingleStepInner();
             ++m_fallback_steps;
-          } while (!(m_module_active && DispatchableAt(ppc.pc)) &&
+          } while (!(m_module_active && DispatchableAt(ModuleAddress(ppc.pc, ppc.msr.Hex))) &&
                    !IsHostCallAddress(ppc.pc) && ppc.downcount > 0 &&
                    *state_ptr == CPU::State::Running);
         }
+#endif
       }
     } while (ppc.downcount > 0 && *state_ptr == CPU::State::Running);
   }
 }
 
+StaticRecompStats::Reason StaticRecompCore::ClassifyUndispatchable(u32 address)
+{
+  using Reason = StaticRecompStats::Reason;
+  if (!m_module_active)
+    return Reason::ModuleInactive;
+  if (IsForcedFallbackAddress(address))
+    return Reason::ForcedRange;
+  if (ChunkIndexOf(ModuleAddress(address, m_system.GetPPCState().msr.Hex)) >= 0)
+    return Reason::ChunkFailed;
+  // Exception handlers run translated or not, so accept both views of the
+  // area below the first DOL section.
+  if ((address & 0x7FFFFFFFu) < 0x3000u)
+    return Reason::LowMemory;
+  return Reason::OutsideModule;
+}
+
+void StaticRecompCore::StopUncovered(StaticRecompStats::Reason reason, u32 address)
+{
+  const auto& ppc = m_system.GetPPCState();
+  // Exception vectors are not missing code: the game faulted at SRR0.
+  const bool guest_fault = reason == StaticRecompStats::Reason::LowMemory;
+  g_static_recomp_stop_message = fmt::format(
+      "{} pc=0x{:08X} ({}) msr=0x{:08X} lr=0x{:08X} ctr=0x{:08X} srr0=0x{:08X} srr1=0x{:08X} "
+      "dar=0x{:08X} r1=0x{:08X}",
+      guest_fault ? "the game crashed:" : "no native code for", address,
+      StaticRecompStats::ReasonName(reason), ppc.msr.Hex, ppc.spr[SPR_LR], ppc.spr[SPR_CTR],
+      ppc.spr[SPR_SRR0], ppc.spr[SPR_SRR1], ppc.spr[SPR_DAR], ppc.gpr[1]);
+  std::fprintf(stderr, "[staticrecomp] STOP: %s\n", g_static_recomp_stop_message.c_str());
+  std::fflush(stderr);
+  m_stats.RecordStop(reason, address);
+  m_system.GetCPU().Break();
+  Host_Message(HostMessageID::WMUserStop);
+}
+
+void StaticRecompCore::RunFallbackJit(StaticRecompStats::Reason reason)
+{
+  // The JIT runs its own CoreTiming::Advance loop, so downcount alone cannot
+  // measure it; global ticks span slice boundaries.
+  auto& core_timing = m_system.GetCoreTiming();
+  const auto& ppc = m_system.GetPPCState();
+  const u32 entry_pc = ppc.pc;
+  const u64 start_ticks = core_timing.GetTicks();
+  const auto start_time = std::chrono::steady_clock::now();
+  m_fallback_jit->Run();
+  const auto host_time = std::chrono::steady_clock::now() - start_time;
+  m_stats.RecordJit(reason, entry_pc, ppc.pc, core_timing.GetTicks() - start_ticks,
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(host_time).count());
+}
+
 void StaticRecompCore::SingleStep()
 {
+  m_stats.RecordSingleStep();
   // Debugger stepping runs through the interpreter; state outside Run() lives
   // in PowerPCState, so no sync is needed.
   auto& system = m_system;
   system.GetCoreTiming().Advance();
+#ifdef RECOMPCORE_NATIVE_ONLY
+  // Only a disc's own apploader and the debugger single-step, and this build
+  // loads the game natively instead. A zero PC ends CBoot::RunFunction.
+  StopUncovered(StaticRecompStats::Reason::OutsideModule, system.GetPPCState().pc);
+  system.GetPPCState().pc = 0;
+#else
   system.GetPPCState().downcount -= system.GetInterpreter().SingleStepInner();
+#endif
 }

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <cstdint>
+#include <cstdlib>
 #include <map>
 #include <optional>
 #include <string>
@@ -138,6 +139,98 @@ void CBoot::SetupBAT(Core::System& system, bool is_wii)
   mmu.IBATUpdated();
 }
 
+// Does what a retail Wii disc's apploader does, without running its PowerPC
+// code: loads main.dol, the file table and BI2, and fills in the low-memory
+// words it leaves for the game. Checked against RAM captured after the real
+// apploader (2009/12/11, the one on every Super Mario Galaxy 2 disc) had run.
+bool CBoot::RunNativeWiiApploader(Core::System& system, const Core::CPUThreadGuard& guard,
+                                  const DiscIO::VolumeDisc& volume,
+                                  const std::vector<DiscIO::Riivolution::Patch>& patches)
+{
+  const DiscIO::Partition partition = volume.GetGamePartition();
+  auto& memory = system.GetMemory();
+  const auto fail = [](const char* what) {
+    ERROR_LOG_FMT(BOOT, "Native apploader: {}", what);
+    return false;
+  };
+
+  const auto dol_word = volume.ReadSwapped<u32>(0x420, partition);
+  const auto fst_word = volume.ReadSwapped<u32>(0x424, partition);
+  const auto fst_size_word = volume.ReadSwapped<u32>(0x428, partition);
+  const auto fst_max_word = volume.ReadSwapped<u32>(0x42c, partition);
+  if (!dol_word || !fst_word || !fst_size_word || !fst_max_word)
+    return fail("cannot read the disc header");
+  constexpr u32 MEM1_END = 0x81800000;
+  constexpr u32 BI2_SIZE = 0x2000;
+  const u64 dol_offset = u64(*dol_word) << 2;
+  const u64 fst_size = u64(*fst_size_word) << 2;
+  const u64 fst_max = u64(*fst_max_word) << 2;
+  if (fst_size > fst_max || fst_max > 0x00800000)
+    return fail("bad file table size");
+  const u32 fst_address = (MEM1_END - static_cast<u32>(fst_max)) & ~31u;
+  const u32 bi2_address = fst_address - BI2_SIZE;
+
+  const auto load = [&](u64 offset, u32 address, u32 length) {
+    if (!DVDRead(system, volume, offset, address & 0x3fffffff, length, partition))
+      return false;
+    DiscIO::Riivolution::ApplyApploaderMemoryPatches(guard, patches, address, length);
+    return true;
+  };
+
+  if (!load(0x440, bi2_address, BI2_SIZE))
+    return fail("cannot read BI2");
+
+  // DOL header: 7 text and 11 data sections as offset, address and size tables.
+  u64 total = 0;
+  for (u32 i = 0; i < 18; ++i)
+  {
+    const auto offset = volume.ReadSwapped<u32>(dol_offset + i * 4, partition);
+    const auto address = volume.ReadSwapped<u32>(dol_offset + 0x48 + i * 4, partition);
+    const auto size = volume.ReadSwapped<u32>(dol_offset + 0x90 + i * 4, partition);
+    if (!offset || !address || !size)
+      return fail("cannot read the main.dol header");
+    if (*size == 0)
+      continue;
+    const u64 length = (u64(*size) + 31) & ~u64(31);
+    if (*address < 0x80003400 || *address + length > bi2_address)
+      return fail("a main.dol section does not fit in MEM1");
+    if (!load(dol_offset + *offset, *address, static_cast<u32>(length)))
+      return fail("cannot read a main.dol section");
+    total += length;
+  }
+  const auto entry = volume.ReadSwapped<u32>(dol_offset + 0xe0, partition);
+  if (!entry || total == 0)
+    return fail("main.dol is empty");
+
+  const u32 fst_length = (static_cast<u32>(fst_size) + 31) & ~31u;
+  if (!load(u64(*fst_word) << 2, fst_address, fst_length))
+    return fail("cannot read the file table");
+  total += fst_length;
+
+  const auto dual_layer_word = volume.ReadSwapped<u32>(0x440 + 0x30, partition);
+  memory.Write_U32(0x0D15EA5E, 0x20);
+  memory.Write_U32(1, 0x24);
+  memory.Write_U32(0, 0x30);
+  memory.Write_U32(fst_address, 0x34);  // MEM1 arena end
+  memory.Write_U32(fst_address, 0x38);  // file table
+  memory.Write_U32(static_cast<u32>(fst_max), 0x3c);
+  memory.Write_U32(MEM1_END, 0xec);  // debug monitor: none
+  memory.Write_U32(memory.GetRamSizeReal(), 0xf0);
+  memory.Write_U32(bi2_address, 0xf4);
+  memory.Write_U32(static_cast<u32>(total), 0x30d4);
+  memory.Write_U16(0, 0x30e4);
+  memory.Write_U32(fst_address, 0x3110);
+  memory.Write_U8(0x80, 0x315d);
+  memory.Write_U32(0x0038151D, 0x3188);  // the IOS this apploader was built for
+  memory.Write_U8(dual_layer_word == 0x7ED40000u ? 0x81 : 0x80, 0x319c);
+
+  auto& ppc_state = system.GetPPCState();
+  ppc_state.iCache.Reset(system.GetJitInterface());
+  ppc_state.gpr[3] = *entry;
+  ppc_state.pc = *entry;
+  return true;
+}
+
 bool CBoot::RunApploader(Core::System& system, const Core::CPUThreadGuard& guard, bool is_wii,
                          const DiscIO::VolumeDisc& volume,
                          const std::vector<DiscIO::Riivolution::Patch>& riivolution_patches)
@@ -156,6 +249,16 @@ bool CBoot::RunApploader(Core::System& system, const Core::CPUThreadGuard& guard
     return false;
   }
   DVDRead(system, volume, offset + 0x20, 0x01200000, *size + *trailer, partition);
+#ifndef RECOMPCORE_NATIVE_ONLY
+  if (is_wii && Config::Get(Config::MAIN_CPU_CORE) == PowerPC::CPUCore::StaticRecomp &&
+      !std::getenv("STATICRECOMP_DISC_APPLOADER"))
+#else
+  if (!is_wii)
+    return false;  // only the Wii loader has a native version
+#endif
+  {
+    return RunNativeWiiApploader(system, guard, volume, riivolution_patches);
+  }
 
   // TODO - Make Apploader(or just RunFunction()) debuggable!!!
 

@@ -12,7 +12,9 @@
 
 #include "Core/Core.h"
 #include "Core/PowerPC/CPUCoreBase.h"
+#ifndef RECOMPCORE_NATIVE_ONLY
 #include "Core/PowerPC/CachedInterpreter/CachedInterpreter.h"
+#endif
 #include "Core/PowerPC/JitCommon/JitBase.h"
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PPCSymbolDB.h"
@@ -20,11 +22,11 @@
 #include "Core/PowerPC/StaticRecomp/StaticRecompCore.h"
 #include "Core/System.h"
 
-#ifdef _M_X86_64
+#if defined(_M_X86_64) && !defined(RECOMPCORE_NATIVE_ONLY)
 #include "Core/PowerPC/Jit64/Jit.h"
 #endif
 
-#ifdef _M_ARM_64
+#if defined(_M_ARM_64) && !defined(RECOMPCORE_NATIVE_ONLY)
 #include "Core/PowerPC/JitArm64/Jit.h"
 #endif
 
@@ -55,6 +57,7 @@ CPUCoreBase* JitInterface::InitJitCore(PowerPC::CPUCore core)
 {
   switch (core)
   {
+#ifndef RECOMPCORE_NATIVE_ONLY
 #ifdef _M_X86_64
   case PowerPC::CPUCore::JIT64:
     m_jit = std::make_unique<Jit64>(m_system);
@@ -68,6 +71,7 @@ CPUCoreBase* JitInterface::InitJitCore(PowerPC::CPUCore core)
   case PowerPC::CPUCore::CachedInterpreter:
     m_jit = std::make_unique<CachedInterpreter>(m_system);
     break;
+#endif
 
   case PowerPC::CPUCore::StaticRecomp:
     m_jit = std::make_unique<StaticRecompCore>(m_system, m_static_recomp_module_source);

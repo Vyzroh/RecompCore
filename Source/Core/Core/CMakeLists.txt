@@ -616,6 +616,8 @@ add_library(core
   PowerPC/StaticRecomp/StaticRecompCore_Run.cpp
   PowerPC/StaticRecomp/StaticRecompCore.h
   PowerPC/StaticRecomp/StaticRecompModuleSource.h
+  PowerPC/StaticRecomp/StaticRecompStats.cpp
+  PowerPC/StaticRecomp/StaticRecompStats.h
   PowerPC/StaticRecomp/StaticRecompLockstep.cpp
   PowerPC/StaticRecomp/StaticRecompLockstep.h
   PowerPC/StaticRecomp/StaticRecompLockstep_Trampolines.cpp
@@ -752,6 +754,20 @@ elseif(_M_ARM_64)
     PowerPC/JitArm64/JitArm64_Tables.cpp
     PowerPC/JitArmCommon/BackPatch.h
   )
+endif()
+
+# Ship without any PowerPC emulator: the game's CPU code comes only from the
+# recompiled module, and code it does not cover stops the game with a report.
+option(RECOMPCORE_NATIVE_ONLY "Build without the PowerPC JIT and interpreter" OFF)
+if(RECOMPCORE_NATIVE_ONLY)
+  get_target_property(_core_sources core SOURCES)
+  list(FILTER _core_sources EXCLUDE REGEX
+    "PowerPC/(Jit64|Jit64Common|JitArm64|JitArmCommon|CachedInterpreter|Interpreter)/")
+  list(REMOVE_ITEM _core_sources
+    PowerPC/JitCommon/ConstantPropagation.cpp
+    PowerPC/StaticRecomp/StaticRecompLockstep_Check.cpp)
+  set_target_properties(core PROPERTIES SOURCES "${_core_sources}")
+  target_compile_definitions(core PUBLIC RECOMPCORE_NATIVE_ONLY)
 endif()
 
 target_link_libraries(core

@@ -4,6 +4,7 @@
 #include "Core/PowerPC/StaticRecomp/StaticRecompCore.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -19,15 +20,22 @@
 #include "Core/PowerPC/StaticRecomp/StaticRecompLockstep.h"
 #include "Core/System.h"
 
-#ifdef _M_X86_64
+#if defined(_M_X86_64) && !defined(RECOMPCORE_NATIVE_ONLY)
 #include "Core/PowerPC/Jit64/Jit.h"
 #endif
-#ifdef _M_ARM_64
+#if defined(_M_ARM_64) && !defined(RECOMPCORE_NATIVE_ONLY)
 #include "Core/PowerPC/JitArm64/Jit.h"
 #endif
 
 
 StaticRecompCore* g_static_recomp_core = nullptr;
+
+std::string g_static_recomp_stop_message;
+
+const std::string& StaticRecompStopMessage()
+{
+  return g_static_recomp_stop_message;
+}
 
 u32 StaticRecompShouldYieldAt(u32 address)
 {
@@ -131,7 +139,7 @@ bool StaticRecompCore::ShouldYieldAt(u32 address)
     m_host_call_passthrough = false;
     return false;
   }
-  if (m_module_active && DispatchableAt(address))
+  if (m_module_active && DispatchableAt(ModuleAddress(address, m_system.GetPPCState().msr.Hex)))
     return true;
   return IsHostCallAddress(address);
 }
@@ -146,6 +154,8 @@ StaticRecompCore::~StaticRecompCore() = default;
 void StaticRecompCore::Init()
 {
   g_static_recomp_core = this;
+  g_static_recomp_stop_message.clear();
+  m_stats.Start();
   RefreshConfig();
   m_collect_dispatch_samples = std::getenv("STATICRECOMP_DISPATCH_SAMPLES") != nullptr;
   const char* fallback_override = std::getenv("STATICRECOMP_FALLBACK_RANGES");
@@ -179,36 +189,79 @@ void StaticRecompCore::Init()
   m_guest.external_user_data = this;
 
   std::fprintf(stderr, "[staticrecomp] core init\n");
+  if (std::getenv("STATICRECOMP_WATCHDOG"))
+  {
+    m_watchdog_stop = false;
+    m_watchdog = std::thread([this] {
+      u64 last = ~0ull;
+      int still = 0;
+      while (!m_watchdog_stop)
+      {
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        const u64 now = reinterpret_cast<volatile u64&>(m_native_dispatches);
+        still = now == last && now != 0 ? still + 1 : 0;
+        last = now;
+        if (still == 10)
+        {
+          const volatile CPUState& g = m_guest;
+          std::fprintf(stderr,
+                       "[staticrecomp] WATCHDOG: no dispatch for 5s: pc=0x%08X lr=0x%08X "
+                       "ctr=0x%08X msr=0x%08X srr0=0x%08X srr1=0x%08X r1=0x%08X r3=0x%08X "
+                       "r4=0x%08X downcount=%d dispatches=%llu\n",
+                       g.pc, g.lr, g.ctr, g.msr, g.srr0, g.srr1, g.gpr[1], g.gpr[3], g.gpr[4],
+                       static_cast<int>(g.downcount), static_cast<unsigned long long>(now));
+          std::fflush(stderr);
+        }
+      }
+    });
+  }
 
   LoadModule();
   m_idle_pc = Config::Get(Config::MAIN_STATICRECOMP_IDLE_PC);
   m_lockstep_verifier = std::make_unique<StaticRecompLockstep::StaticRecompLockstepVerifier>(*this);
   m_lockstep_verifier->Init();
 
+#ifdef RECOMPCORE_NATIVE_ONLY
+  m_allow_fallback = false;
+#else
+  const char* allow_fallback = std::getenv("STATICRECOMP_FALLBACK");
+  m_allow_fallback = allow_fallback && *allow_fallback ?
+                         *allow_fallback != '0' :
+                         Config::Get(Config::MAIN_STATICRECOMP_FALLBACK);
+  if (m_allow_fallback)
+  {
 #ifdef _M_ARM_64
-  m_fallback_jit = std::make_unique<JitArm64>(m_system);
+    m_fallback_jit = std::make_unique<JitArm64>(m_system);
 #elif defined(_M_X86_64)
-  m_fallback_jit = std::make_unique<Jit64>(m_system);
+    m_fallback_jit = std::make_unique<Jit64>(m_system);
 #endif
+  }
   if (m_fallback_jit)
   {
     m_fallback_jit->SetStaticRecompFallback(true);
     m_fallback_jit->Init();
     m_fallback_jit->SetStaticRecompFallback(true);
   }
+#endif
 }
 
 void StaticRecompCore::Shutdown()
 {
+  m_watchdog_stop = true;
+  if (m_watchdog.joinable())
+    m_watchdog.join();
   g_static_recomp_core = nullptr;
   std::fprintf(stderr,
                "[staticrecomp] shutdown: native=%llu fallback=%llu native_exc=%llu hook_fb=%llu "
-               "smc_failed=%u verifications=%llu reverify_events=%llu bursts=%llu cycles=%llu\n",
+               "smc_failed=%u verifications=%llu reverify_events=%llu bursts=%llu cycles=%llu "
+               "jit_entries=%llu jit_cycles=%llu\n",
                (unsigned long long)m_native_dispatches, (unsigned long long)m_fallback_steps,
                (unsigned long long)m_native_exceptions,
                (unsigned long long)m_hook_fallback_instructions, m_failed_chunks,
                (unsigned long long)m_verifications, (unsigned long long)m_reverify_events,
-               (unsigned long long)m_bursts, (unsigned long long)m_charged_cycles);
+               (unsigned long long)m_bursts, (unsigned long long)m_charged_cycles,
+               (unsigned long long)m_stats.JitEntries(), (unsigned long long)m_stats.JitCycles());
+  WriteStatsReport();
   std::vector<std::pair<u32, u64>> dispatch_samples(m_dispatch_samples.begin(),
                                                     m_dispatch_samples.end());
   std::sort(dispatch_samples.begin(), dispatch_samples.end(),
@@ -237,6 +290,23 @@ void StaticRecompCore::Shutdown()
     m_fallback_jit->Shutdown();
     m_fallback_jit.reset();
   }
+}
+
+void StaticRecompCore::WriteStatsReport() const
+{
+  const char* override_path = std::getenv("STATICRECOMP_REPORT");
+  const std::string path = override_path && *override_path ?
+                               std::string(override_path) :
+                               File::GetUserPath(D_LOGS_IDX) + "static_recomp_report.json";
+  const StaticRecompStats::NativeTotals native{m_native_dispatches, m_bursts,
+                                               m_charged_cycles,    m_native_exceptions,
+                                               m_verifications,     m_reverify_events,
+                                               m_failed_chunks};
+  File::CreateFullPath(path);
+  if (m_stats.WriteReport(path, SConfig::GetInstance().GetGameID(), native))
+    std::fprintf(stderr, "[staticrecomp] report: %s\n", path.c_str());
+  else
+    ERROR_LOG_FMT(POWERPC, "StaticRecomp: cannot write report '{}'", path);
 }
 
 void StaticRecompCore::LoadModule()

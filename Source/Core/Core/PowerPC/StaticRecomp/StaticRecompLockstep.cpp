@@ -47,8 +47,18 @@ StaticRecompLockstepVerifier::~StaticRecompLockstepVerifier()
   }
 }
 
+#ifdef RECOMPCORE_NATIVE_ONLY
+// The check replays blocks on Dolphin's interpreter, which this build lacks.
+void StaticRecompLockstepVerifier::LockstepCheck(u32, u32, const CPUState&)
+{
+}
+#endif
+
 void StaticRecompLockstepVerifier::Init()
 {
+#ifdef RECOMPCORE_NATIVE_ONLY
+  return;
+#endif
   const char* enable = std::getenv("STATICRECOMP_LOCKSTEP");
   if (!enable || enable[0] == '0' || enable[0] == '\0')
     return;

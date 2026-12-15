@@ -45,3 +45,7 @@ struct StaticRecompModuleSource
   HostCallRangeContains host_call_range_contains = nullptr;
   void* host_call_user = nullptr;
 };
+
+// Why the last session stopped itself, or empty if it did not. Read it after
+// the core has shut down.
+const std::string& StaticRecompStopMessage();

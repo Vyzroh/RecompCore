@@ -44,6 +44,17 @@ void StaticRecompCore::AdvanceGuestTimebase(u64 cpu_cycles)
   m_timebase_cycle_remainder = total_cycles % SystemTimers::TIMER_RATIO;
 }
 
+void StaticRecompCore::FlushGuestCycles()
+{
+  const s64 pending = -m_guest.downcount - m_flushed_cycles;
+  if (pending <= 0)
+    return;
+  m_system.GetPPCState().downcount -= static_cast<int>(pending);
+  m_charged_cycles += static_cast<u64>(pending);
+  AdvanceGuestTimebase(static_cast<u64>(pending));
+  m_flushed_cycles += pending;
+}
+
 void StaticRecompCore::SyncIn()
 {
   auto& power_pc = m_system.GetPowerPC();
@@ -55,7 +66,7 @@ void StaticRecompCore::SyncIn()
     std::memcpy(&m_guest.fpr[i], &ppc.ps[i].ps0, sizeof(u64));
     std::memcpy(&m_guest.ps1[i], &ppc.ps[i].ps1, sizeof(u64));
   }
-  m_guest.pc = ppc.pc;
+  m_guest.pc = ModuleAddress(ppc.pc, ppc.msr.Hex);
   m_guest.lr = ppc.spr[SPR_LR];
   m_guest.ctr = ppc.spr[SPR_CTR];
   m_guest.cr = ppc.cr.Get();
@@ -82,6 +93,7 @@ void StaticRecompCore::SyncIn()
   m_guest.reserve_valid = ppc.reserve;
   m_guest.exception = 0;
   m_guest.program_exception = 0;
+  m_flushed_cycles = 0;
   m_guest.downcount = 0;  // charge accumulator, not a copy of ppc.downcount
 
   if (m_module && m_module->on_state_loaded)
@@ -96,10 +108,12 @@ void StaticRecompCore::SyncOut()
   // Flush any cycle charge the module accumulated since the last flush
   // (matters on the mid-dispatch fallback path, where the interpreter step
   // that follows must see up-to-date time).
-  ppc.downcount += static_cast<int>(m_guest.downcount);
+  ppc.downcount += static_cast<int>(m_guest.downcount + m_flushed_cycles);
   m_guest.downcount = 0;
+  m_flushed_cycles = 0;
 
   SetPPCStateFromGuestState(m_guest, ppc);
+  ppc.pc = ppc.npc = FetchAddress(m_guest.pc, m_guest.msr);
   // Timebase is owned by Dolphin's CoreTiming; native code cannot write it.
 
   if (ppc.msr.Hex != m_guest.msr)
