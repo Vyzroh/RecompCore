@@ -45,6 +45,14 @@ bool aurora_take_framebuffer_readback(const uint8_t** rgba, uint32_t* width, uin
 /* Drive GPU event processing while waiting for take (no frame, no present). */
 void aurora_pump_framebuffer_readback();
 
+/*
+ * Present crop (GXRuntime recomp patch): show only the normalized rect
+ * (u0, v0)-(u1, v1) of the frame in the window, at that rect's aspect (the
+ * game's XFB out of a taller EFB). An empty or out-of-range rect shows the
+ * whole frame. Readbacks are unaffected.
+ */
+void aurora_set_present_crop(float u0, float v0, float u1, float v1);
+
 #ifdef __cplusplus
 }
 #endif

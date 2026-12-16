@@ -2534,5 +2534,8 @@ extern BPMemory bpmem;
 
 void LoadBPReg(u8 reg, u32 value, int cycles_into_future);
 void LoadBPRegPreprocess(u8 reg, u32 value, int cycles_into_future);
+// OpcodeDecoder scan-only mode: bpmem (with BP_MASK), PE draw done/tokens and
+// XFB copy tracking only.
+void LoadBPRegScanOnly(u8 reg, u32 value, int cycles_into_future);
 
 std::pair<std::string, std::string> GetBPRegInfo(u8 cmd, u32 cmddata);

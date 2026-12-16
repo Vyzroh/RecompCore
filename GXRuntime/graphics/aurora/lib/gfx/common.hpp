@@ -11,6 +11,7 @@
 #include <functional>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include <aurora/gfx.h>
 #include <aurora/math.hpp>
@@ -241,6 +242,26 @@ uint32_t current_frame() noexcept;
 void render_pass(const wgpu::RenderPassEncoder& pass, uint32_t idx);
 void after_submit() noexcept;
 void gpu_synchronize();
+
+// EFB peeks (GXRuntime recomp patch): colour as a<<24|r<<16|g<<8|b and Z24 on
+// the logical EFB grid (vi::configured_fb_size), width*height entries each.
+struct EfbSnapshot {
+  uint32_t width = 0;
+  uint32_t height = 0;
+  std::vector<uint32_t> color;
+  std::vector<uint32_t> depth;
+};
+// Recording thread, mid-frame: submit the frame recorded so far (without
+// presenting), read the EFB back, and continue in a new frame that loads the
+// EFB. False if no frame is recording or the readback failed.
+bool snapshot_efb(EfbSnapshot& out);
+// Same, without waiting (lagged EFB peeks): snapshot_efb_begin() submits the
+// frame so far, starts the readback and continues in a new frame at once (false
+// if nothing could be submitted now; at most one snapshot may be in flight).
+// snapshot_efb_poll() returns 2 and fills `out` when the readback is complete,
+// 1 while it is pending and 0 when it failed or none is in flight.
+bool snapshot_efb_begin();
+int snapshot_efb_poll(EfbSnapshot& out);
 void after_present() noexcept;
 float calculate_fps() noexcept;
 void resolve_pass(TextureHandle texture, ClipRect rect, bool clearColor, bool clearAlpha, bool clearDepth,
@@ -292,6 +313,9 @@ template <typename T>
 static Range push_indices(ArrayRef<T> data, size_t alignment) {
   return push_indices(reinterpret_cast<const uint8_t*>(data.data()), data.size() * sizeof(T), alignment);
 }
+// Bytes in this frame's index staging buffer so far (where the next unaligned
+// push_indices lands).
+size_t index_bytes_pushed();
 Range push_uniform(const uint8_t* data, size_t length);
 template <typename T>
 static Range push_uniform(const T& data) {

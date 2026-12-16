@@ -77,6 +77,12 @@ bool GPFifoManager::IsBNE() const
   return false;
 }
 
+void GPFifoManager::SetFifoTap(FifoTapCallback callback, void* user)
+{
+  m_fifo_tap = callback;
+  m_fifo_tap_user = user;
+}
+
 void GPFifoManager::ResetGatherPipe()
 {
   SetGatherPipeCount(0);
@@ -104,6 +110,11 @@ void GPFifoManager::UpdateGatherPipe()
       processor_interface.m_fifo_cpu_write_pointer += GATHER_PIPE_SIZE;
 
     system.GetCommandProcessor().GatherPipeBursted();
+    if (m_fifo_tap &&
+        system.GetCommandProcessor().GetFifo().bFF_GPLinkEnable.load(std::memory_order_relaxed))
+    {
+      m_fifo_tap(m_gather_pipe + processed, GATHER_PIPE_SIZE, m_fifo_tap_user);
+    }
   }
 
   // move back the spill bytes

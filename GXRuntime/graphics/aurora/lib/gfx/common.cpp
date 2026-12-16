@@ -2,6 +2,7 @@
 
 #include "clear.hpp"
 #include "depth_peek.hpp"
+#include "efb_peek.hpp"
 #include "efb_readback.hpp"
 #include "../internal.hpp"
 #include "../webgpu/gpu.hpp"
@@ -22,6 +23,7 @@
 #include "../window.hpp"
 
 #include <atomic>
+#include <cstring>
 #include <chrono>
 #include <deque>
 #include <mutex>
@@ -195,6 +197,7 @@ struct RenderPass {
   bool offscreen = false;
   bool observable = false;
   bool captureDepthSnapshot = false;
+  bool efbPeek = false;
   bool sealed = false;
   std::vector<tex_palette_conv::ConvRequest> paletteConvs;
 };
@@ -620,13 +623,23 @@ static inline void push_command(CommandType type, const Command::Data& data) {
   auto& renderPass = current_render_passes()[g_currentRenderPass];
   ASSERT(!renderPass.sealed, "Attempted to append command {} to sealed render pass {}", magic_enum::enum_name(type),
          g_currentRenderPass);
-  renderPass.commands.push_back({
+  // A frame has tens of thousands of commands: grow straight to the size the
+  // previous frames reached instead of doubling up from nothing every frame.
+  static size_t s_commandHint = 0;
+  auto& commands = renderPass.commands;
+  if (commands.size() == commands.capacity()) {
+    commands.reserve(std::max(commands.size() * 2, std::max<size_t>(s_commandHint, 64)));
+  }
+  commands.push_back({
       .type = type,
 #ifdef AURORA_GFX_DEBUG_GROUPS
       .debugGroupStack = g_debugGroupStack,
 #endif
       .data = data,
   });
+  if (commands.size() > s_commandHint) {
+    s_commandHint = commands.size();
+  }
 }
 
 template <>
@@ -915,9 +928,50 @@ void push_draw_command(gxcore::DrawData data) {
 }
 
 template <>
+gxcore::DrawData* get_last_draw_command() {
+  if (g_currentRenderPass >= current_render_passes().size()) {
+    return nullptr;
+  }
+  auto& commands = current_render_passes()[g_currentRenderPass].commands;
+  if (commands.empty()) {
+    return nullptr;
+  }
+  auto& last = commands.back();
+  if (last.type != CommandType::Draw || last.data.draw.type != ShaderType::GXCore) {
+    return nullptr;
+  }
+  return &last.data.draw.gxcore;
+}
+
+template <>
 PipelineRef pipeline_ref(const gxcore::PipelineConfig& config) {
-  return find_pipeline(ShaderType::GXCore, config,
-                       [=] { return gxcore::create_pipeline(config); });
+  // A draw stream asks for the same few dozen pipelines tens of thousands of
+  // times a frame. A config that was found built earlier in this frame needs
+  // none of find_pipeline's work (the lookup under the cache mutex, and the
+  // std::function holding a copy of the config). Entries are only made for
+  // pipelines already in the cache and are dropped on the next frame, so the
+  // slow path still sees the first use of a pipeline in each frame.
+  struct FastEntry {
+    uint32_t frame = UINT32_MAX;
+    PipelineRef ref = 0;
+    gxcore::PipelineConfig config{};
+  };
+  static FastEntry s_fast[64];
+  const PipelineRef hash = xxh3_hash(config, static_cast<HashType>(ShaderType::GXCore));
+  FastEntry& entry = s_fast[hash & 63u];
+  const uint32_t frame = current_frame();
+  if (entry.frame == frame && entry.ref == hash &&
+      std::memcmp(&entry.config, &config, sizeof(config)) == 0) {
+    return hash;
+  }
+  const PipelineRef ref = find_pipeline(ShaderType::GXCore, config,
+                                        [=] { return gxcore::create_pipeline(config); });
+  if (ref == hash && pipeline_ready(ref)) {
+    entry.frame = frame;
+    entry.ref = ref;
+    entry.config = config;
+  }
+  return ref;
 }
 #endif
 
@@ -1092,10 +1146,14 @@ void shutdown() {
   }
   shutdown_pipeline_cache();
   depth_peek::shutdown();
+  efb_peek::shutdown();
   tex_copy_conv::shutdown();
   tex_palette_conv::shutdown();
   texture_replacement::shutdown();
   gx::shutdown();
+#ifdef AURORA_ENABLE_GXCORE
+  gxcore::shutdown();
+#endif
 #ifdef AURORA_ENABLE_RMLUI
   rmlui::shutdown_pipeline();
 #endif
@@ -1222,6 +1280,8 @@ bool begin_frame() {
   set_efb_targets(pass);
   pass.clearColorValue = gx::g_gxState.clearColor;
   pass.clearDepthValue = gx::clear_depth_value();
+  pass.clearColor = gx::g_gxState.clearOnBeginColor;
+  pass.clearDepth = gx::g_gxState.clearOnBeginDepth;
   g_currentRenderPass = 0;
   // Refresh render viewport/scissor from logical in case FB size changed
   g_cachedViewport = gx::map_logical_viewport(gx::g_gxState.logicalViewport);
@@ -1485,6 +1545,10 @@ static void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& pa
   if (passInfo.captureDepthSnapshot) {
     depth_peek::encode_frame_snapshot(cmd, passInfo.copySourceDepthView, passInfo.targetSize, passInfo.msaaSamples);
   }
+  if (passInfo.efbPeek) {
+    efb_peek::encode(cmd, passInfo.copySourceView, passInfo.copySourceDepthView, passInfo.targetSize,
+                     passInfo.msaaSamples);
+  }
 
   if (passInfo.resolveTarget) {
     const auto& dstSize = passInfo.resolveTarget->size;
@@ -1530,11 +1594,116 @@ static void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& pa
 }
 
 void after_submit() noexcept {
+  efb_peek::after_submit();
   depth_peek::after_submit();
   efb_readback::after_submit();
 }
 
 void gpu_synchronize() { render_worker::synchronize(); }
+
+// Submit the frame recorded so far for an EFB snapshot (no present). False if
+// no frame is recording or the current pass cannot be closed here.
+static bool efb_snapshot_submit() {
+  if (g_recordingFrame == nullptr || g_inOffscreen || g_currentRenderPass == UINT32_MAX) {
+    return false;
+  }
+  auto& frame = current_frame_packet();
+  frame.uniforms.append_zeroes(gx::MaxUniformSize);
+  auto& pass = frame.renderPasses[g_currentRenderPass];
+  pass.observable = true;
+  pass.efbPeek = true;
+  efb_peek::arm();
+  enqueue_pass(frame, g_recordingFrameSlot, g_currentRenderPass);
+  g_currentRenderPass = UINT32_MAX;
+  // The frame ends here without a present; the next one continues from the EFB.
+  end_frame([](wgpu::CommandEncoder& encoder) {
+    webgpu::gpu_prof::frame_end(encoder);
+    const wgpu::CommandBufferDescriptor cmdBufDescriptor{.label = "EFB peek command buffer"};
+    const auto buffer = encoder.Finish(&cmdBufDescriptor);
+    g_queue.Submit(1, &buffer);
+    webgpu::gpu_prof::after_submit();
+    after_submit();
+  });
+  return true;
+}
+
+// Begin the frame that continues after a snapshot: it loads the EFB (the
+// clear flags of the interrupted frame are kept for the one after).
+static bool efb_snapshot_continue() {
+  const bool clearColor = gx::g_gxState.clearOnBeginColor;
+  const bool clearDepth = gx::g_gxState.clearOnBeginDepth;
+  gx::g_gxState.clearOnBeginColor = false;
+  gx::g_gxState.clearOnBeginDepth = false;
+  bool began = false;
+  for (int attempt = 0; attempt < 8 && !began; ++attempt) {
+    began = begin_frame();
+  }
+  gx::g_gxState.clearOnBeginColor = clearColor;
+  gx::g_gxState.clearOnBeginDepth = clearDepth;
+  return began;
+}
+
+bool snapshot_efb(EfbSnapshot& out) {
+  ZoneScoped;
+  // GXLIVE_PEEK_TRACE=1: every 500 snapshots print where the time went.
+  static const bool trace = std::getenv("GXLIVE_PEEK_TRACE") != nullptr;
+  static double tEnd = 0, tWait = 0, tBegin = 0;
+  static unsigned count = 0;
+  const auto t0 = PresentClock::now();
+  if (!efb_snapshot_submit()) {
+    return false;
+  }
+  bool ok = false;
+  const auto t1 = PresentClock::now();
+  const auto deadline = PresentClock::now() + std::chrono::seconds{5};
+  for (;;) {
+    const int status = efb_peek::status();
+    if (status == 2) {
+      ok = efb_peek::take(out);
+      break;
+    }
+    if (status == 0 || PresentClock::now() > deadline) {
+      efb_peek::cancel();
+      break;
+    }
+    wait_for_gpu_progress(std::chrono::microseconds{100});
+  }
+  const auto t2 = PresentClock::now();
+  const bool began = efb_snapshot_continue();
+  if (trace) {
+    const auto t3 = PresentClock::now();
+    const auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    tEnd += ms(t0, t1);
+    tWait += ms(t1, t2);
+    tBegin += ms(t2, t3);
+    if (++count % 500 == 0) {
+      std::fprintf(stderr, "[efb peek] %u snapshots: end_frame %.2f ms, GPU+readback wait %.2f ms, begin_frame %.2f ms (each avg)\n",
+                   count, tEnd / 500, tWait / 500, tBegin / 500);
+      tEnd = tWait = tBegin = 0;
+    }
+  }
+  return ok && began;
+}
+
+bool snapshot_efb_begin() {
+  ZoneScoped;
+  if (!efb_snapshot_submit()) {
+    return false;
+  }
+  efb_snapshot_continue();
+  return true;
+}
+
+int snapshot_efb_poll(EfbSnapshot& out) {
+  const int status = efb_peek::status();
+  if (status == 2) {
+    return efb_peek::take(out) ? 2 : 0;
+  }
+  if (status == 1 && render_worker::is_idle()) {
+    enqueue_process_events(); // lets Dawn run the readback map callback
+  }
+  return status;
+}
 
 void after_present() noexcept {
   const auto now = PresentClock::now();
@@ -1705,6 +1874,8 @@ Range push_indices(const uint8_t* data, size_t length, size_t alignment) {
   ZoneScoped;
   return push(current_frame_packet().indices, data, length, alignment);
 }
+
+size_t index_bytes_pushed() { return current_frame_packet().indices.size(); }
 
 Range push_uniform(const uint8_t* data, size_t length) {
   ZoneScoped;

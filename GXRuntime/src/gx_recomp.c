@@ -824,6 +824,18 @@ bool dol_gx_recomp_note_display_copy(DolGxRecompState* gx, u32 clear) {
 bool dol_gx_recomp_note_bp_reg(DolGxRecompState* gx, u8 reg, u32 value) {
     if (gx == NULL)
         return false;
+    if (reg == 0xFEu) {
+        /* BPMEM_BP_MASK: mask the next write (J3D display lists use it to set
+         * cmode0's blend fields without touching color/alpha update). */
+        gx->bp_mask_inv = ~value & 0x00FFFFFFu;
+        gx->bp_regs[reg] = value;
+        gx->bp_valid[reg] = true;
+        return true;
+    }
+    if (gx->bp_mask_inv != 0u) {
+        value = (gx->bp_regs[reg] & gx->bp_mask_inv) | (value & ~gx->bp_mask_inv & 0x00FFFFFFu);
+        gx->bp_mask_inv = 0u;
+    }
     gx->bp_regs[reg] = value;
     gx->bp_valid[reg] = true;
     dol_gx_recomp_trace_event(gx, DOL_GX_RECOMP_EVENT_BP_REG, reg, value, 0, 0);
@@ -885,6 +897,7 @@ bool dol_gx_recomp_capture_xf_transform(DolGxRecompState* gx, u16 base, u8 count
     if (!touches_pn && !touches_tex && !touches_scalar && !touches_window &&
         !touches_light && !touches_normal)
         return false;
+    ++gx->transform_generation;
     bool captured = false;
     for (u32 w = 0u; w < count; ++w) {
         const u32 xf_addr = (u32)base + w;

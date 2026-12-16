@@ -307,6 +307,10 @@ struct GXState {
   GXLogicOp blendOp = GX_LO_CLEAR;
   GXCompare depthFunc = GX_LEQUAL;
   Vec4<float> clearColor{0.f, 0.f, 0.f, 1.f};
+  // Whether the next frame's first EFB pass clears (gxcore: only after a display
+  // copy that asked for the copy-clear; the very first frame always clears).
+  bool clearOnBeginColor = true;
+  bool clearOnBeginDepth = true;
   u32 clearDepth = 0xFFFFFF;
   GXPixelFmt pixelFmt = GX_PF_RGB8_Z24;
   GXZFmt16 zFmt = GX_ZC_LINEAR;

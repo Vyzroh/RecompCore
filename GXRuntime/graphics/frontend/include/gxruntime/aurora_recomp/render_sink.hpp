@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <span>
 #include <vector>
 
 extern "C" {
@@ -96,7 +98,21 @@ struct RenderResourcePacket {
   std::uint32_t copy_clear = 0;
 };
 
+// One IndexedArraySpan resource (the fields RenderResourcePacket carries for
+// it), when a draw packet carries its spans itself.
+struct RenderIndexedSpan {
+  std::uint32_t index = 0;         // CP array
+  std::uint32_t size = 0;          // bytes of the array the draw reads
+  std::uint32_t count = 0;         // vertices
+  std::uint32_t vtx_fmt = 0;
+  std::uint32_t vertex_offset = 0; // as RenderResourcePacket
+  std::uint32_t index_size = 0;
+  std::uint32_t element_size = 0;
+};
+
 struct RenderDrawPacket {
+  // Most spans a draw packet carries (more go out as resource packets).
+  static constexpr std::uint32_t kMaxInlineSpans = 16u;
   std::uint32_t primitive = 0;
   std::uint32_t vtx_fmt = 0;
   std::uint32_t vertex_count = 0;
@@ -116,6 +132,10 @@ struct RenderDrawPacket {
   std::uint32_t transform_flags = 0;
   std::uint32_t current_pn_matrix = 0;
   std::uint32_t payload_pn_matrix_mask = 0;
+  // Identity of the transform snapshot below (position_matrix_valid_mask
+  // through xf_reg_mask): two draws with the same nonzero serial carry the
+  // same values. 0 = unknown (always copy).
+  std::uint32_t transform_serial = 0;
   std::uint32_t position_matrix_valid_mask = 0;
   float viewport[6]{};
   float projection[6]{};
@@ -139,6 +159,12 @@ struct RenderDrawPacket {
   std::uint16_t tex_matrix_word_mask[DOL_GX_RECOMP_TEX_MATRIX_COUNT]{};
   std::uint32_t xf_regs[DOL_GX_RECOMP_XF_REG_COUNT]{};
   std::uint64_t xf_reg_mask = 0;
+  // The IndexedArraySpan resources of the draw's indexed attributes: the
+  // frontend emits them right after the draw as resource packets, unless the
+  // sink takes them inline (AuroraRenderSink::takes_inline_spans), in which
+  // case they are here, in the same order, and not sent as packets.
+  std::uint32_t inline_span_count = 0;
+  RenderIndexedSpan inline_spans[kMaxInlineSpans]{};
 };
 
 struct RenderPacket {
@@ -156,6 +182,16 @@ public:
   virtual ~AuroraRenderSink() = default;
 
   virtual bool submit_packet(const RenderPacket& packet) = 0;
+
+  // A sink that returns true gets each draw's IndexedArraySpan resources in
+  // RenderDrawPacket::inline_spans (a draw with more than kMaxInlineSpans still
+  // sends them as packets) and handles them exactly like the resource packets
+  // that would follow the draw.
+  virtual bool takes_inline_spans() const { return false; }
+  // The frontend calls this when it has emitted the packets of a flush (or
+  // before it drops the data they pointed to): everything a packet referenced
+  // by pointer (RenderDrawPacket::vertex_payload) is valid until then.
+  virtual void packets_done() {}
 };
 
 class RecordingAuroraRenderSink final : public AuroraRenderSink {
@@ -250,9 +286,27 @@ struct ConsumedDraw {
   // per-vertex indices), retained from the Draw packet so an issuing sink can
   // assemble vertices after submit. Empty when the packet carried no payload.
   std::vector<std::uint8_t> vertex_payload;
+  // With ConsumingAuroraRenderSink::set_borrow_payload the payload is not
+  // copied: vertex_payload stays empty and these point into the frontend's
+  // buffer (valid until AuroraRenderSink::packets_done).
+  const std::uint8_t* borrowed_payload = nullptr;
+  std::size_t borrowed_payload_size = 0;
+  // The draw's payload bytes, borrowed or retained.
+  std::span<const std::uint8_t> payload() const {
+    return borrowed_payload != nullptr
+               ? std::span<const std::uint8_t>{borrowed_payload,
+                                               borrowed_payload_size}
+               : std::span<const std::uint8_t>{vertex_payload};
+  }
   std::uint32_t transform_flags = 0;
   std::uint32_t current_pn_matrix = 0;
   std::uint32_t payload_pn_matrix_mask = 0;
+  // RenderDrawPacket::transform_serial of the transform part below, and a
+  // serial of `texture`/`textures` that changes whenever either changes value
+  // (0 = unknown). Equal serials mean equal values; GxCoreSink uses them to
+  // reuse the previous draw's plan.
+  std::uint32_t transform_serial = 0;
+  std::uint32_t texture_serial = 0;
   std::uint32_t position_matrix_valid_mask = 0;
   float viewport[6]{};
   float projection[6]{};
@@ -286,6 +340,7 @@ using ConsumedDrawObserver = void (*)(const ConsumedDraw& draw,
 class ConsumingAuroraRenderSink final : public AuroraRenderSink {
 public:
   bool submit_packet(const RenderPacket& packet) override;
+  bool takes_inline_spans() const override { return true; }
 
   void reset();
 
@@ -293,6 +348,8 @@ public:
   // bytes. Pass nullptr for pure validation (no resolution).
   void set_guest_resolver(const DolGuestAddressResolver* resolver) {
     resolver_ = resolver;
+    for (auto& memo : array_resolve_)
+      memo = ArrayResolveMemo{};
   }
 
   // Streaming mode (backend shadow path): keep only the most recent draw so
@@ -300,6 +357,15 @@ public:
   // accumulate. The immediately-following INDEXED_SPAN packets still patch the
   // retained draw. Tests leave this off to inspect the full draw list.
   void set_streaming(bool streaming) { streaming_ = streaming; }
+  // Off: accumulate_assembly only counts draws and fires the observer; the
+  // assembled element/byte, topology and storage statistics stay zero (they
+  // walk every vertex of every draw). On by default.
+  void set_assembly_stats(bool enabled) { assembly_stats_ = enabled; }
+  // Keep a draw's payload as a pointer into the packet instead of a copy
+  // (ConsumedDraw::borrowed_payload). The packet's bytes then have to outlive
+  // the draw's observer call: call flush_assembly() when the frontend reports
+  // AuroraRenderSink::packets_done.
+  void set_borrow_payload(bool enabled) { borrow_payload_ = enabled; }
   // Optional observer called exactly once when a draw becomes span-complete:
   // either when the next draw arrives or when flush_assembly() is called at a
   // frame boundary. This lets a live backend export focused diagnostics without
@@ -389,6 +455,8 @@ private:
   static constexpr std::uint32_t kArrayCount = 16u;
 
   bool resolve_array_input(ConsumedArrayInput& input);
+  // Append the span's array to the most recent draw (false: an empty span).
+  bool add_indexed_span(const RenderIndexedSpan& span);
   void tally_array_input(bool resolved);
   void untally_array_input(bool resolved);
   // Assemble `draw` (if its trailing spans are in) and fold the result into the
@@ -397,11 +465,34 @@ private:
 
   const DolGuestAddressResolver* resolver_ = nullptr;
   bool streaming_ = false;
+  bool assembly_stats_ = true;
+  bool borrow_payload_ = false;
+  // Last successful array resolve per CP array. A resolver maps a guest
+  // address to the same host bytes and available length whatever the size
+  // asked for, so a span at the same base resolves iff it fits `available`.
+  struct ArrayResolveMemo {
+    const DolGuestAddressResolver* resolver = nullptr;
+    std::uint32_t base = 0;
+    const void* data = nullptr;
+    std::uint32_t available = 0;
+  };
+  ArrayResolveMemo array_resolve_[kArrayCount]{};
   ConsumedDrawObserver draw_observer_ = nullptr;
   void* draw_observer_user_ = nullptr;
   ConsumedArrayBinding arrays_[kArrayCount]{};
+  // Bit per array with base and stride bound (ConsumedDraw::active_array_mask).
+  std::uint32_t active_array_mask_ = 0;
+  void update_active_array(std::uint32_t index) {
+    if (arrays_[index].base_valid && arrays_[index].stride_valid)
+      active_array_mask_ |= 1u << index;
+    else
+      active_array_mask_ &= ~(1u << index);
+  }
   ConsumedTexture bound_texture_{};
   ConsumedTexture bound_textures_[ConsumedDraw::kMaxTexmaps]{}; // per-texmap slot
+  // Moves on whenever bound_texture_ or a slot changes value; never repeats a
+  // value within the sink's life (reset() moves it on too).
+  std::uint32_t texture_serial_ = 1;
   bool cull_all_ = false;
 
   std::vector<ConsumedDraw> draws_;

@@ -33,6 +33,7 @@
 namespace OpcodeDecoder
 {
 bool g_record_fifo_data = false;
+std::atomic<bool> g_scan_only{false};
 
 template <bool is_preprocess>
 class RunCallback final : public Callback
@@ -256,9 +257,139 @@ public:
   bool m_in_display_list = false;
 };
 
+// See g_scan_only. Cycle counts match RunCallback so single core / SyncGPU
+// timing is unchanged.
+class ScanCallback final : public Callback
+{
+public:
+  OPCODE_CALLBACK(void OnXF(u16 address, u8 count, const u8* data)) { m_cycles += 18 + 6 * count; }
+  OPCODE_CALLBACK(void OnCP(u8 command, u32 value))
+  {
+    m_cycles += 12;
+    const u8 sub_command = command & CP_COMMAND_MASK;
+    // Keep the vertex loader dirty flags as the full path does, so turning
+    // scan mode off later rebuilds the loaders.
+    if (sub_command == MATINDEX_A || sub_command == MATINDEX_B)
+    {
+      VertexLoaderManager::g_needs_cp_xf_consistency_check = true;
+    }
+    else if (sub_command == VCD_LO || sub_command == VCD_HI)
+    {
+      VertexLoaderManager::g_main_vat_dirty = BitSet8::AllTrue(CP_NUM_VAT_REG);
+      VertexLoaderManager::g_bases_dirty = true;
+      VertexLoaderManager::g_needs_cp_xf_consistency_check = true;
+    }
+    else if (sub_command == CP_VAT_REG_A || sub_command == CP_VAT_REG_B ||
+             sub_command == CP_VAT_REG_C)
+    {
+      VertexLoaderManager::g_main_vat_dirty[command & CP_VAT_MASK] = true;
+      VertexLoaderManager::g_needs_cp_xf_consistency_check = true;
+    }
+    else if (sub_command == ARRAY_BASE)
+    {
+      VertexLoaderManager::g_bases_dirty = true;
+    }
+    g_main_cp_state.LoadCPReg(command, value);
+  }
+  OPCODE_CALLBACK(void OnBP(u8 command, u32 value))
+  {
+    m_cycles += 12;
+    LoadBPRegScanOnly(command, value, m_cycles);
+  }
+  OPCODE_CALLBACK(void OnIndexedLoad(CPArray array, u32 index, u16 address, u8 size))
+  {
+    m_cycles += 6;
+  }
+  OPCODE_CALLBACK(void OnPrimitiveCommand(OpcodeDecoder::Primitive primitive, u8 vat,
+                                          u32 vertex_size, u16 num_vertices, const u8* vertex_data))
+  {
+    m_cycles += num_vertices * 4 * 3 + 6;
+  }
+  OPCODE_CALLBACK_NOINLINE(void OnDisplayList(u32 address, u32 size))
+  {
+    m_cycles += 6;
+    if (m_in_display_list)
+    {
+      WARN_LOG_FMT(VIDEO, "recursive display list detected");
+      return;
+    }
+    m_in_display_list = true;
+    auto& system = Core::System::GetInstance();
+    auto& fifo = system.GetFifo();
+    const u8* start_address;
+    if (fifo.UseDeterministicGPUThread())
+      start_address = static_cast<u8*>(fifo.PopFifoAuxBuffer(size));
+    else
+      start_address = system.GetMemory().GetPointerForRange(address, size);
+    if (start_address != nullptr)
+      Run(start_address, size, *this);
+    m_in_display_list = false;
+  }
+  OPCODE_CALLBACK(void OnNop(u32 count)) { m_cycles += 6 * count; }
+  OPCODE_CALLBACK(void OnUnknown(u8 opcode, const u8* data))
+  {
+    if (static_cast<Opcode>(opcode) == Opcode::GX_CMD_UNKNOWN_METRICS ||
+        static_cast<Opcode>(opcode) == Opcode::GX_CMD_INVL_VC)
+    {
+      m_cycles += 6;
+    }
+    else
+    {
+      Core::System::GetInstance().GetCommandProcessor().HandleUnknownOpcode(opcode, data, false);
+      m_cycles += 1;
+    }
+  }
+  OPCODE_CALLBACK(void OnCommand(const u8* data, u32 size)) {}
+  OPCODE_CALLBACK(CPState& GetCPState()) { return g_main_cp_state; }
+  OPCODE_CALLBACK(u32 GetVertexSize(u8 vat))
+  {
+    // Cached per VAT, keyed on the VCD and VAT register values, so CP state
+    // changed elsewhere (savestate load, full mode) cannot leave it stale.
+    const CPState& cp = g_main_cp_state;
+    SizeCache& c = s_size_cache[vat];
+    if (c.desc_low != cp.vtx_desc.low.Hex || c.desc_high != cp.vtx_desc.high.Hex ||
+        c.g0 != cp.vtx_attr[vat].g0.Hex || c.g1 != cp.vtx_attr[vat].g1.Hex ||
+        c.g2 != cp.vtx_attr[vat].g2.Hex || !c.valid)
+    {
+      c.desc_low = cp.vtx_desc.low.Hex;
+      c.desc_high = cp.vtx_desc.high.Hex;
+      c.g0 = cp.vtx_attr[vat].g0.Hex;
+      c.g1 = cp.vtx_attr[vat].g1.Hex;
+      c.g2 = cp.vtx_attr[vat].g2.Hex;
+      c.size = VertexLoaderBase::GetVertexSize(cp.vtx_desc, cp.vtx_attr[vat]);
+      c.valid = true;
+    }
+    return c.size;
+  }
+
+  u32 m_cycles = 0;
+  bool m_in_display_list = false;
+
+private:
+  struct SizeCache
+  {
+    u32 desc_low = 0, desc_high = 0, g0 = 0, g1 = 0, g2 = 0, size = 0;
+    bool valid = false;
+  };
+  // Only used from the thread that runs the FIFO.
+  static inline SizeCache s_size_cache[CP_NUM_VAT_REG]{};
+};
+
 template <bool is_preprocess>
 u8* RunFifo(DataReader src, u32* cycles)
 {
+  if constexpr (!is_preprocess)
+  {
+    if (IsScanOnly() && !g_record_fifo_data)
+    {
+      auto callback = ScanCallback{};
+      const u32 size = Run(src.GetPointer(), static_cast<u32>(src.size()), callback);
+      if (cycles != nullptr)
+        *cycles = callback.m_cycles;
+      src.Skip(size);
+      return src.GetPointer();
+    }
+  }
   using CallbackT = RunCallback<is_preprocess>;
   auto callback = CallbackT{};
   u32 size = Run(src.GetPointer(), static_cast<u32>(src.size()), callback);

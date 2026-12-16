@@ -1210,6 +1210,11 @@ void end_pipeline_frame() {
   }
 }
 
+bool pipeline_ready(PipelineRef ref) {
+  std::lock_guard guard{g_pipelineMutex};
+  return g_pipelines.find(ref) != g_pipelines.end();
+}
+
 bool get_pipeline(PipelineRef ref, wgpu::RenderPipeline& pipeline) {
   std::lock_guard guard{g_pipelineMutex};
   const auto it = g_pipelines.find(ref);

@@ -2,6 +2,8 @@
 #include "gxruntime/aurora_recomp/retail_gx_frontend.hpp"
 #include "gxruntime/aurora_recomp/retail_gx_frontend_c.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <new>
 
@@ -183,6 +185,7 @@ std::uint32_t copy_trigger_texture_format(std::uint32_t value, bool is_depth) {
     case 0x8:
       return 0x11; // GX_TF_Z8 (top 8 bits)
     case 0x3:
+    case 0xB: // RG8 -> GX_TF_Z16 (upper 16 bits of Z24: Z_hi in RGB, Z_mid in A)
       return 0x13; // GX_TF_Z16
     case 0x9:
       return 0x39; // GX_CTF_Z8M (middle 8 bits)
@@ -246,11 +249,13 @@ std::uint32_t payload_pn_matrix_mask(const DolGxRecompState& state,
   return mask;
 }
 
-DrawTransformSnapshot snapshot_transform(const DolGxRecompState& state,
-                                         const DolGxRecompVertexLayout& layout,
-                                         std::span<const std::uint8_t> vertex_data,
-                                         std::uint16_t vertex_count) {
-  DrawTransformSnapshot out{};
+// The transform state a draw sees, minus the two per-draw fields
+// (current_pn_matrix, payload_pn_matrix_mask; the payload flag in
+// transform_flags is added per draw too).
+void fill_snapshot(DrawTransformSnapshot& out, const DolGxRecompState& state) {
+  out.transform_flags = 0;
+  out.projection_type = 0;
+  out.position_matrix_valid_mask = 0;
   if (state.viewport_valid) {
     out.transform_flags |= kDrawTransformViewportValid;
     std::memcpy(out.viewport, state.viewport, sizeof(out.viewport));
@@ -260,11 +265,6 @@ DrawTransformSnapshot snapshot_transform(const DolGxRecompState& state,
     std::memcpy(out.projection, state.projection, sizeof(out.projection));
     out.projection_type = state.projection_type;
   }
-  out.current_pn_matrix = state.current_pn_matrix;
-  out.payload_pn_matrix_mask =
-      payload_pn_matrix_mask(state, layout, vertex_data, vertex_count);
-  if (out.payload_pn_matrix_mask != 0u)
-    out.transform_flags |= kDrawTransformPayloadPnMatrixValid;
   for (std::uint32_t i = 0; i < DOL_GX_RECOMP_POSITION_MATRIX_COUNT; ++i) {
     if (!state.position_matrix_valid[i])
       continue;
@@ -286,7 +286,188 @@ DrawTransformSnapshot snapshot_transform(const DolGxRecompState& state,
               sizeof(out.tex_matrix_word_mask));
   std::memcpy(out.xf_regs, state.xf_regs, sizeof(out.xf_regs));
   out.xf_reg_mask = state.xf_reg_mask;
-  return out;
+}
+
+std::uint32_t next_snapshot_serial() {
+  static std::atomic<std::uint32_t> serial{0};
+  return serial.fetch_add(1u, std::memory_order_relaxed) + 1u;
+}
+
+// Event -> packet mapping of make_render_packet, written into an existing
+// packet so the (large) draw part is neither zeroed nor copied per event. Only
+// the small parts and the draw's own scalars are set. A draw's transform part
+// is left to the caller; `packet.draw` of a non-draw packet is never touched.
+void fill_event_packet(RenderPacket& packet, std::uint32_t sequence,
+                       const DolGxRecompTraceEvent& event) {
+  packet.kind = RenderPacketKind::TraceEvent;
+  packet.sequence = sequence;
+  packet.event = event;
+  packet.stream = {};
+  packet.state = {};
+  packet.resource = {};
+  switch (event.kind) {
+  case DOL_GX_RECOMP_EVENT_FIFO_BYTES:
+    packet.kind = RenderPacketKind::Stream;
+    packet.stream = {
+        .kind = RenderStreamKind::FifoBytes,
+        .size = event.a,
+        .total_size = event.b,
+    };
+    break;
+  case DOL_GX_RECOMP_EVENT_DISPLAY_LIST:
+    packet.kind = RenderPacketKind::Stream;
+    packet.stream = {
+        .kind = RenderStreamKind::DisplayList,
+        .address = event.a,
+        .size = event.b,
+        .address_space = event.c,
+    };
+    break;
+  case DOL_GX_RECOMP_EVENT_CP_ARRAY_BASE:
+    packet.kind = RenderPacketKind::State;
+    packet.state = {
+        .kind = RenderStateKind::CpArrayBase,
+        .index = event.a,
+        .value = event.b,
+    };
+    break;
+  case DOL_GX_RECOMP_EVENT_CP_ARRAY_STRIDE:
+    packet.kind = RenderPacketKind::State;
+    packet.state = {
+        .kind = RenderStateKind::CpArrayStride,
+        .index = event.a,
+        .value = event.b,
+    };
+    break;
+  case DOL_GX_RECOMP_EVENT_CP_VCD:
+    packet.kind = RenderPacketKind::State;
+    packet.state = {
+        .kind = RenderStateKind::CpVcd,
+        .index = event.a,
+        .value = event.b,
+    };
+    break;
+  case DOL_GX_RECOMP_EVENT_CP_VAT:
+    packet.kind = RenderPacketKind::State;
+    packet.state = {
+        .kind = RenderStateKind::CpVat,
+        .index = event.a,
+        .value = event.c,
+        .aux0 = event.b,
+    };
+    break;
+  case DOL_GX_RECOMP_EVENT_VERTEX_LAYOUT:
+    packet.kind = RenderPacketKind::State;
+    packet.state = {
+        .kind = RenderStateKind::VertexLayout,
+        .index = event.a,
+        .value = event.b,
+        .aux0 = event.c,
+    };
+    break;
+  case DOL_GX_RECOMP_EVENT_BP_REG:
+    packet.kind = RenderPacketKind::State;
+    packet.state = {
+        .kind = RenderStateKind::BpReg,
+        .index = event.a,
+        .value = event.b,
+    };
+    break;
+  case DOL_GX_RECOMP_EVENT_XF_LOAD:
+    packet.kind = RenderPacketKind::State;
+    packet.state = {
+        .kind = RenderStateKind::XfLoad,
+        .index = event.a,
+        .value = event.b,
+    };
+    break;
+  case DOL_GX_RECOMP_EVENT_INDEXED_XF_LOAD:
+    packet.kind = RenderPacketKind::State;
+    packet.state = {
+        .kind = RenderStateKind::IndexedXfLoad,
+        .index = event.a,
+        .value = event.b,
+        .aux0 = event.c,
+        .aux1 = event.d,
+    };
+    break;
+  case DOL_GX_RECOMP_EVENT_CULL_ALL:
+    packet.kind = RenderPacketKind::State;
+    packet.state = {
+        .kind = RenderStateKind::CullAll,
+        .value = event.a,
+    };
+    break;
+  case DOL_GX_RECOMP_EVENT_INVALIDATE_VTX_CACHE:
+    packet.kind = RenderPacketKind::State;
+    packet.state = {
+        .kind = RenderStateKind::InvalidateVtxCache,
+    };
+    break;
+  case DOL_GX_RECOMP_EVENT_INDEXED_SPAN:
+    packet.kind = RenderPacketKind::Resource;
+    packet.resource = {
+        .kind = RenderResourceKind::IndexedArraySpan,
+        .index = event.a,
+        .size = event.b,
+        .count = event.c,
+        .vtx_fmt = event.d,
+        .vertex_offset = event.e,
+        .index_size = event.f,
+        .element_size = event.g,
+    };
+    break;
+  case DOL_GX_RECOMP_EVENT_TEXTURE:
+    packet.kind = RenderPacketKind::Resource;
+    packet.resource = {
+        .kind = RenderResourceKind::Texture,
+        .index = event.a,
+        .address = event.b,
+        .size = event.c,
+        .format = event.d,
+        .width = event.e,
+        .height = event.f,
+        .tlut_address = event.tlut_address,
+        .tlut_format = event.tlut_format,
+        .tlut_entries = event.tlut_entries,
+    };
+    break;
+  case DOL_GX_RECOMP_EVENT_TLUT:
+    packet.kind = RenderPacketKind::Resource;
+    packet.resource = {
+        .kind = RenderResourceKind::Tlut,
+        .index = event.a,
+        .address = event.b,
+        .size = event.c,
+        .format = event.d,
+    };
+    break;
+  case DOL_GX_RECOMP_EVENT_COPY_DESTINATION:
+    packet.kind = RenderPacketKind::Resource;
+    packet.resource = {
+        .kind = RenderResourceKind::CopyDestination,
+        .address = event.a,
+        .size = event.b,
+        .format = event.c,
+        .width = event.g >> 16,
+        .height = event.g & 0xFFFFu,
+        .copy_src_x = event.e,
+        .copy_src_y = event.f,
+        .copy_clear = event.d,
+    };
+    break;
+  case DOL_GX_RECOMP_EVENT_DRAW:
+    packet.kind = RenderPacketKind::Draw;
+    packet.draw.primitive = event.a;
+    packet.draw.vtx_fmt = event.b;
+    packet.draw.vertex_count = event.c;
+    packet.draw.vertex_size = event.d;
+    packet.draw.vertex_payload = nullptr;
+    packet.draw.vertex_payload_size = 0;
+    break;
+  default:
+    break;
+  }
 }
 
 } // namespace
@@ -300,10 +481,15 @@ RetailGxFrontend::RetailGxFrontend(const DolGuestAddressResolver& resolver) {
 void RetailGxFrontend::reset(const DolGuestAddressResolver* resolver) {
   dol_gx_recomp_init(&state_, resolver);
   fifo_buffer_.clear();
-  draw_payload_queue_.clear();
-  draw_transform_queue_.clear();
-  draw_payload_head_ = 0u;
-  draw_transform_head_ = 0u;
+  draw_queue_.clear();
+  payload_arena_.clear();
+  snapshots_.clear();
+  snapshot_generation_ = 0u;
+  draw_head_ = 0u;
+  draw_packet_ = RenderPacket{};
+  other_packet_ = RenderPacket{};
+  draw_packet_serial_ = 0u;
+  std::memset(array_resolve_, 0, sizeof(array_resolve_));
   zero_vertex_draws_ = 0u;
   emitted_trace_count_ = 0u;
   next_packet_sequence_ = 0u;
@@ -377,8 +563,11 @@ bool RetailGxFrontend::flush(AuroraRenderSink* sink) {
   }
 
   std::size_t consumed = 0;
-  if (!parse_stream(fifo_buffer_, true, true, 0u, &consumed))
+  parse_failed_ = false;
+  if (!parse_stream(fifo_buffer_, true, true, 0u, &consumed)) {
+    parse_failed_ = true;
     return false;
+  }
 
   if (consumed != 0u) {
     fifo_buffer_.erase(fifo_buffer_.begin(),
@@ -410,7 +599,8 @@ bool RetailGxFrontend::write_display_list(std::span<const std::uint8_t> bytes,
   // no-op, the list bytes are recorded, then parsed at DL depth with partial
   // commands forbidden and full consumption required.
   if (!bytes.empty()) {
-    if (!dol_gx_recomp_push_fifo(&state_, bytes.data(),
+    if (fifo_recording_ &&
+        !dol_gx_recomp_push_fifo(&state_, bytes.data(),
                                  static_cast<std::uint32_t>(bytes.size())))
       return false;
     std::size_t dl_consumed = 0;
@@ -428,6 +618,43 @@ bool RetailGxFrontend::write_display_list(std::span<const std::uint8_t> bytes,
   if (packet_drain_enabled_)
     drain_emitted_packets(state_.trace_count);
   return true;
+}
+
+std::size_t RetailGxFrontend::skip_failed_command(AuroraRenderSink* sink) {
+  if (!parse_failed_) {
+    // The sink rejected a packet after a clean parse (the bytes are already
+    // consumed): drop what was not emitted rather than submit it again.
+    if (packet_drain_enabled_)
+      drain_emitted_packets(state_.trace_count);
+    return 0u;
+  }
+  parse_failed_ = false;
+  if (fifo_buffer_.empty())
+    return 0u;
+  // Undo the failed command's partial records; the commands before it were
+  // applied to the register state and keep their events.
+  if (command_trace_mark_ <= state_.trace_count)
+    state_.trace_count = command_trace_mark_;
+  if (command_draw_mark_ < draw_queue_.size())
+    draw_queue_.resize(command_draw_mark_);
+  payload_arena_.shrink_to(command_payload_mark_);
+  if (command_fifo_mark_ <= state_.fifo.size)
+    state_.fifo.size = command_fifo_mark_;
+  const std::size_t start = std::min(command_pos_, fifo_buffer_.size());
+  const std::size_t drop = std::min(
+      fifo_buffer_.size(), start + std::max<std::size_t>(command_size_, 1u));
+  fifo_buffer_.erase(fifo_buffer_.begin(),
+                     fifo_buffer_.begin() + static_cast<std::ptrdiff_t>(drop));
+
+  // Packet drain mode (the live stream's): emit the good prefix now; a sink
+  // rejection there is the sink's own failure and drops the rest.
+  if (packet_drain_enabled_) {
+    notify_events(emitted_trace_count_);
+    if (sink != nullptr)
+      (void)emit_new_packets(*sink, emitted_trace_count_);
+    drain_emitted_packets(state_.trace_count);
+  }
+  return drop - start;
 }
 
 bool RetailGxFrontend::replay_fifo(std::span<const std::uint8_t> bytes,
@@ -494,10 +721,19 @@ bool RetailGxFrontend::parse_stream(std::span<const std::uint8_t> bytes,
                                     std::size_t* consumed) {
   if (consumed == nullptr || depth > 4u)
     return false;
+  record_fifo_bytes = record_fifo_bytes && fifo_recording_;
 
   std::size_t pos = 0;
   while (pos < bytes.size()) {
     const std::uint8_t cmd = bytes[pos];
+    if (depth == 0u) {
+      command_pos_ = pos;
+      command_size_ = 0u;
+    }
+    command_trace_mark_ = state_.trace_count;
+    command_draw_mark_ = draw_queue_.size();
+    command_payload_mark_ = payload_arena_.size();
+    command_fifo_mark_ = state_.fifo.size;
     if (cmd == 0x00u) {
       if (record_fifo_bytes &&
           !dol_gx_recomp_push_fifo(&state_, bytes.data() + pos, 1u))
@@ -509,6 +745,8 @@ bool RetailGxFrontend::parse_stream(std::span<const std::uint8_t> bytes,
     if (cmd == DOL_GX_CMD_LOAD_CP_REG) {
       if (pos + 6u > bytes.size())
         break;
+      if (depth == 0u)
+        command_size_ = 6u;
       if (record_fifo_bytes &&
           !dol_gx_recomp_push_fifo(&state_, bytes.data() + pos, 6u))
         return false;
@@ -529,6 +767,8 @@ bool RetailGxFrontend::parse_stream(std::span<const std::uint8_t> bytes,
       const std::size_t command_size = 5u + static_cast<std::size_t>(count) * 4u;
       if (pos + command_size > bytes.size())
         break;
+      if (depth == 0u)
+        command_size_ = command_size;
       if (record_fifo_bytes &&
           !dol_gx_recomp_push_fifo(&state_, bytes.data() + pos,
                                    static_cast<std::uint32_t>(command_size)))
@@ -546,6 +786,8 @@ bool RetailGxFrontend::parse_stream(std::span<const std::uint8_t> bytes,
     if (cmd == 0x20u || cmd == 0x28u || cmd == 0x30u || cmd == 0x38u) {
       if (pos + 5u > bytes.size())
         break;
+      if (depth == 0u)
+        command_size_ = 5u;
       if (record_fifo_bytes &&
           !dol_gx_recomp_push_fifo(&state_, bytes.data() + pos, 5u))
         return false;
@@ -589,6 +831,8 @@ bool RetailGxFrontend::parse_stream(std::span<const std::uint8_t> bytes,
     if (cmd == DOL_GX_CMD_CALL_DL) {
       if (pos + 9u > bytes.size())
         break;
+      if (depth == 0u)
+        command_size_ = 9u;
       if (record_fifo_bytes &&
           !dol_gx_recomp_push_fifo(&state_, bytes.data() + pos, 9u))
         return false;
@@ -602,7 +846,8 @@ bool RetailGxFrontend::parse_stream(std::span<const std::uint8_t> bytes,
       DolGuestResolvedRange range;
       if (!dol_gx_recomp_resolve_display_list(&state_, address, size, &range))
         return false;
-      if (!dol_gx_recomp_push_fifo(&state_, range.data, range.size))
+      if (fifo_recording_ &&
+          !dol_gx_recomp_push_fifo(&state_, range.data, range.size))
         return false;
 
       std::size_t dl_consumed = 0;
@@ -629,6 +874,8 @@ bool RetailGxFrontend::parse_stream(std::span<const std::uint8_t> bytes,
     if (cmd == DOL_GX_CMD_LOAD_BP_REG) {
       if (pos + 5u > bytes.size())
         break;
+      if (depth == 0u)
+        command_size_ = 5u;
       if (record_fifo_bytes &&
           !dol_gx_recomp_push_fifo(&state_, bytes.data() + pos, 5u))
         return false;
@@ -668,6 +915,8 @@ bool RetailGxFrontend::parse_stream(std::span<const std::uint8_t> bytes,
       const std::size_t command_size = 3u + vertex_bytes;
       if (pos + command_size > bytes.size())
         break;
+      if (depth == 0u)
+        command_size_ = command_size;
       if (record_fifo_bytes &&
           !dol_gx_recomp_push_fifo(&state_, bytes.data() + pos,
                                    static_cast<std::uint32_t>(command_size)))
@@ -690,9 +939,10 @@ bool RetailGxFrontend::parse_stream(std::span<const std::uint8_t> bytes,
 
 bool RetailGxFrontend::handle_bp(std::uint32_t raw) {
   const std::uint8_t reg = static_cast<std::uint8_t>(raw >> 24u);
-  const std::uint32_t value = raw & 0x00FFFFFFu;
-  if (!dol_gx_recomp_note_bp_reg(&state_, reg, value))
+  if (!dol_gx_recomp_note_bp_reg(&state_, reg, raw & 0x00FFFFFFu))
     return false;
+  // The stored value has any pending BP mask (reg 0xFE) applied.
+  const std::uint32_t value = state_.bp_regs[reg];
 
   std::uint8_t slot = 0;
   if (map_image0_reg(reg, &slot) || map_image3_reg(reg, &slot))
@@ -720,6 +970,9 @@ bool RetailGxFrontend::handle_bp(std::uint32_t raw) {
     return true;
   case DOL_GX_BP_REG_TRIGGER_EFB_COPY:
     return handle_copy_trigger(value);
+  case DOL_GX_BP_REG_TEX_INVALIDATE:
+    ++state_.texture_invalidate_count;
+    return true;
   case DOL_GX_BP_REG_LOAD_TLUT1: {
     const std::uint16_t tmem_offset =
         static_cast<std::uint16_t>(bp_get(value, 10u, 0u));
@@ -790,6 +1043,37 @@ bool RetailGxFrontend::handle_copy_trigger(std::uint32_t value) {
   return true;
 }
 
+// dol_gx_recomp_indexed_span for the common case, without a call and a
+// multiply per vertex: the largest index gives the largest requirement while
+// index * stride + bias + element size cannot wrap 32 bits. Anything else (and
+// every invalid argument) goes through the C function.
+static bool indexed_span(const std::uint8_t* vertices, std::uint32_t vertex_size,
+                  std::uint16_t vertex_count, std::uint32_t index_offset,
+                  std::uint8_t index_size, std::uint32_t array_stride,
+                  std::uint32_t element_size, std::uint32_t element_bias,
+                  std::uint32_t* span) {
+  if (vertices == nullptr || vertex_count == 0u || vertex_size == 0u ||
+      (index_size != 1u && index_size != 2u) || array_stride == 0u ||
+      array_stride > 0x1000u || element_size == 0u || element_size > 0xFFFFu ||
+      element_bias > 0xFFFFu || index_offset + index_size > vertex_size)
+    return dol_gx_recomp_indexed_span(vertices, vertex_size, vertex_count,
+                                      index_offset, index_size, array_stride,
+                                      element_size, element_bias, span);
+  const std::uint8_t* p = vertices + index_offset;
+  std::uint32_t max_index = 0;
+  if (index_size == 1u) {
+    for (std::uint32_t i = 0; i < vertex_count; ++i, p += vertex_size)
+      max_index = p[0] > max_index ? p[0] : max_index;
+  } else {
+    for (std::uint32_t i = 0; i < vertex_count; ++i, p += vertex_size) {
+      const std::uint32_t index = (static_cast<std::uint32_t>(p[0]) << 8) | p[1];
+      max_index = index > max_index ? index : max_index;
+    }
+  }
+  *span = max_index * array_stride + element_bias + element_size;
+  return true;
+}
+
 bool RetailGxFrontend::handle_draw(std::uint8_t command,
                                    std::span<const std::uint8_t> vertex_data,
                                    std::uint16_t vertex_count,
@@ -811,10 +1095,24 @@ bool RetailGxFrontend::handle_draw(std::uint8_t command,
         .d = layout->vertex_size,
     };
     // Retain this draw's raw per-vertex bytes in trace order; emit_new_packets
-    // pops them in lockstep so each Draw packet references its own payload.
-    draw_payload_queue_.emplace_back(vertex_data.begin(), vertex_data.end());
-    draw_transform_queue_.push_back(
-        snapshot_transform(state_, *layout, vertex_data, vertex_count));
+    // walks the queue in lockstep so each Draw packet references its own
+    // payload. Draws between two transform loads share one snapshot.
+    DrawRecord record;
+    record.payload_offset = static_cast<std::uint32_t>(payload_arena_.size());
+    record.payload_size = static_cast<std::uint32_t>(vertex_data.size());
+    payload_arena_.append(vertex_data.data(), vertex_data.size());
+    if (snapshots_.empty() ||
+        snapshot_generation_ != state_.transform_generation) {
+      DrawTransformSnapshot& snapshot = snapshots_.emplace_back();
+      fill_snapshot(snapshot, state_);
+      snapshot.serial = next_snapshot_serial();
+      snapshot_generation_ = state_.transform_generation;
+    }
+    record.snapshot = static_cast<std::uint32_t>(snapshots_.size() - 1u);
+    record.current_pn_matrix = state_.current_pn_matrix;
+    record.payload_pn_matrix_mask =
+        payload_pn_matrix_mask(state_, *layout, vertex_data, vertex_count);
+    draw_queue_.push_back(record);
   }
 
   for (std::uint32_t i = 0u; i < layout->indexed_attr_count; ++i) {
@@ -824,7 +1122,7 @@ bool RetailGxFrontend::handle_draw(std::uint8_t command,
       return fail_parse("draw indexed attribute invalid", command,
                         command_offset);
     std::uint32_t span = 0;
-    if (!dol_gx_recomp_indexed_span(
+    if (!indexed_span(
             vertex_data.data(), layout->vertex_size, vertex_count,
             spec->vertex_offset, spec->index_size,
             state_.arrays[attr].stride_valid ? state_.arrays[attr].stride : 0u,
@@ -833,10 +1131,20 @@ bool RetailGxFrontend::handle_draw(std::uint8_t command,
           "draw indexed span failed", command, command_offset, attr,
           state_.arrays[attr].stride_valid ? state_.arrays[attr].stride : 0u,
           spec->vertex_offset, spec->index_size);
-    DolGxRecompResolvedArray array;
-    if (!dol_gx_recomp_resolve_cp_array(&state_, attr, span, &array))
-      return fail_parse("draw CP array resolve failed", command,
-                        command_offset);
+    // Only the check matters here (the sink resolves the bytes itself): skip
+    // the resolver when this array already resolved at this base for a span
+    // at least as long.
+    ArrayResolveCache& cached = array_resolve_[attr];
+    if (!state_.arrays[attr].base_valid ||
+        cached.base != state_.arrays[attr].physical_base ||
+        span > cached.available) {
+      DolGxRecompResolvedArray array;
+      if (!dol_gx_recomp_resolve_cp_array(&state_, attr, span, &array))
+        return fail_parse("draw CP array resolve failed", command,
+                          command_offset);
+      cached.base = state_.arrays[attr].physical_base;
+      cached.available = array.range.available;
+    }
     if (state_.trace_count < DOL_GX_RECOMP_MAX_TRACE_EVENTS) {
       state_.trace[state_.trace_count++] = {
           .kind = DOL_GX_RECOMP_EVENT_INDEXED_SPAN,
@@ -856,63 +1164,109 @@ bool RetailGxFrontend::handle_draw(std::uint8_t command,
   return true;
 }
 
+// The packets of the events from `first_event` on, then packets_done: the
+// payload bytes the draw packets pointed to are valid until it returns, and
+// the arena is cleared after the caller's next step.
 bool RetailGxFrontend::emit_new_packets(AuroraRenderSink& sink,
                                         std::uint32_t first_event) {
+  const bool ok = emit_packets(sink, first_event);
+  sink.packets_done();
+  return ok;
+}
+
+bool RetailGxFrontend::emit_packets(AuroraRenderSink& sink,
+                                    std::uint32_t first_event) {
   const auto events = trace_events();
   if (first_event > events.size())
     return false;
+  const bool inline_spans = sink.takes_inline_spans();
 
   for (std::uint32_t i = first_event; i < events.size(); ++i) {
     const std::uint32_t sequence =
         packet_drain_enabled_ ? next_packet_sequence_++ : i;
-    RenderPacket packet = make_render_packet(sequence, events[i]);
-    // Draw events are emitted exactly once, in order, so the retained payloads
-    // pop FIFO in lockstep. Attach this draw's raw bytes for the issuing sink.
-    if (packet.kind == RenderPacketKind::Draw &&
-        draw_payload_head_ < draw_payload_queue_.size()) {
-      const std::vector<std::uint8_t>& payload =
-          draw_payload_queue_[draw_payload_head_++];
-      packet.draw.vertex_payload = payload.data();
-      packet.draw.vertex_payload_size =
-          static_cast<std::uint32_t>(payload.size());
+    const DolGxRecompTraceEvent& event = events[i];
+    if (event.kind != DOL_GX_RECOMP_EVENT_DRAW) {
+      fill_event_packet(other_packet_, sequence, event);
+      if (!sink.submit_packet(other_packet_))
+        return false;
+      continue;
     }
-    if (packet.kind == RenderPacketKind::Draw &&
-        draw_transform_head_ < draw_transform_queue_.size()) {
-      const DrawTransformSnapshot& transform =
-          draw_transform_queue_[draw_transform_head_++];
-      packet.draw.transform_flags = transform.transform_flags;
-      packet.draw.current_pn_matrix = transform.current_pn_matrix;
-      packet.draw.payload_pn_matrix_mask =
-          transform.payload_pn_matrix_mask;
-      packet.draw.position_matrix_valid_mask =
-          transform.position_matrix_valid_mask;
-      std::memcpy(packet.draw.viewport, transform.viewport,
-                  sizeof(packet.draw.viewport));
-      std::memcpy(packet.draw.projection, transform.projection,
-                  sizeof(packet.draw.projection));
-      packet.draw.projection_type = transform.projection_type;
-      std::memcpy(packet.draw.position_matrices, transform.position_matrices,
-                  sizeof(packet.draw.position_matrices));
-      std::memcpy(packet.draw.normal_matrices, transform.normal_matrices,
-                  sizeof(packet.draw.normal_matrices));
-      std::memcpy(packet.draw.normal_matrix_word_mask,
-                  transform.normal_matrix_word_mask,
-                  sizeof(packet.draw.normal_matrix_word_mask));
-      std::memcpy(packet.draw.light_words, transform.light_words,
-                  sizeof(packet.draw.light_words));
-      std::memcpy(packet.draw.light_word_mask, transform.light_word_mask,
-                  sizeof(packet.draw.light_word_mask));
-      std::memcpy(packet.draw.chan_regs, transform.chan_regs,
-                  sizeof(packet.draw.chan_regs));
-      packet.draw.chan_reg_mask = transform.chan_reg_mask;
-      std::memcpy(packet.draw.tex_matrices, transform.tex_matrices,
-                  sizeof(packet.draw.tex_matrices));
-      std::memcpy(packet.draw.tex_matrix_word_mask,
-                  transform.tex_matrix_word_mask,
-                  sizeof(packet.draw.tex_matrix_word_mask));
-      std::memcpy(packet.draw.xf_regs, transform.xf_regs,
-                  sizeof(packet.draw.xf_regs));
-      packet.draw.xf_reg_mask = transform.xf_reg_mask;
+    // Draw events are emitted exactly once, in order, so the queued records pop
+    // FIFO in lockstep. Attach this draw's raw bytes and transform state.
+    RenderPacket& packet = draw_packet_;
+    fill_event_packet(packet, sequence, event);
+    // The draw's IndexedArraySpan events follow it directly. A sink that takes
+    // them inline gets them in the draw packet instead of as packets.
+    packet.draw.inline_span_count = 0;
+    if (inline_spans) {
+      std::uint32_t n = 0;
+      while (i + 1u + n < events.size() &&
+             events[i + 1u + n].kind == DOL_GX_RECOMP_EVENT_INDEXED_SPAN)
+        ++n;
+      if (n <= RenderDrawPacket::kMaxInlineSpans) {
+        for (std::uint32_t k = 0; k < n; ++k) {
+          const DolGxRecompTraceEvent& span = events[i + 1u + k];
+          packet.draw.inline_spans[k] = {
+              .index = span.a,
+              .size = span.b,
+              .count = span.c,
+              .vtx_fmt = span.d,
+              .vertex_offset = span.e,
+              .index_size = span.f,
+              .element_size = span.g,
+          };
+        }
+        packet.draw.inline_span_count = n;
+        if (packet_drain_enabled_)
+          next_packet_sequence_ += n; // the numbers the span packets would take
+        i += n;
+      }
+    }
+    if (draw_head_ < draw_queue_.size()) {
+      const DrawRecord& record = draw_queue_[draw_head_++];
+      packet.draw.vertex_payload = payload_arena_.data() + record.payload_offset;
+      packet.draw.vertex_payload_size = record.payload_size;
+      const DrawTransformSnapshot& transform = snapshots_[record.snapshot];
+      packet.draw.transform_flags =
+          transform.transform_flags |
+          (record.payload_pn_matrix_mask != 0u
+               ? kDrawTransformPayloadPnMatrixValid
+               : 0u);
+      packet.draw.current_pn_matrix = record.current_pn_matrix;
+      packet.draw.payload_pn_matrix_mask = record.payload_pn_matrix_mask;
+      packet.draw.transform_serial = transform.serial;
+      if (draw_packet_serial_ != transform.serial) {
+        draw_packet_serial_ = transform.serial;
+        packet.draw.position_matrix_valid_mask =
+            transform.position_matrix_valid_mask;
+        std::memcpy(packet.draw.viewport, transform.viewport,
+                    sizeof(packet.draw.viewport));
+        std::memcpy(packet.draw.projection, transform.projection,
+                    sizeof(packet.draw.projection));
+        packet.draw.projection_type = transform.projection_type;
+        std::memcpy(packet.draw.position_matrices, transform.position_matrices,
+                    sizeof(packet.draw.position_matrices));
+        std::memcpy(packet.draw.normal_matrices, transform.normal_matrices,
+                    sizeof(packet.draw.normal_matrices));
+        std::memcpy(packet.draw.normal_matrix_word_mask,
+                    transform.normal_matrix_word_mask,
+                    sizeof(packet.draw.normal_matrix_word_mask));
+        std::memcpy(packet.draw.light_words, transform.light_words,
+                    sizeof(packet.draw.light_words));
+        std::memcpy(packet.draw.light_word_mask, transform.light_word_mask,
+                    sizeof(packet.draw.light_word_mask));
+        std::memcpy(packet.draw.chan_regs, transform.chan_regs,
+                    sizeof(packet.draw.chan_regs));
+        packet.draw.chan_reg_mask = transform.chan_reg_mask;
+        std::memcpy(packet.draw.tex_matrices, transform.tex_matrices,
+                    sizeof(packet.draw.tex_matrices));
+        std::memcpy(packet.draw.tex_matrix_word_mask,
+                    transform.tex_matrix_word_mask,
+                    sizeof(packet.draw.tex_matrix_word_mask));
+        std::memcpy(packet.draw.xf_regs, transform.xf_regs,
+                    sizeof(packet.draw.xf_regs));
+        packet.draw.xf_reg_mask = transform.xf_reg_mask;
+      }
     }
     if (!sink.submit_packet(packet))
       return false;
@@ -929,10 +1283,15 @@ void RetailGxFrontend::drain_emitted_packets(std::uint32_t emitted_count) {
   // Drain mode emits every pending event each flush, so all retained draw
   // payloads were just consumed; release them and reset the FIFO cursor so the
   // queue cannot grow unbounded across a long run.
-  draw_payload_queue_.clear();
-  draw_transform_queue_.clear();
-  draw_payload_head_ = 0u;
-  draw_transform_head_ = 0u;
+  draw_queue_.clear();
+  payload_arena_.clear();
+  draw_head_ = 0u;
+  // Keep the newest snapshot: the next draw reuses it while the transform state
+  // is unchanged, and the packet already holds its serial.
+  if (snapshots_.size() > 1u) {
+    snapshots_.front() = snapshots_.back();
+    snapshots_.resize(1u);
+  }
   if (emitted_count >= state_.trace_count) {
     state_.trace_count = 0u;
     emitted_trace_count_ = 0u;

@@ -31,8 +31,13 @@ struct DrawData {
 // v3: S15 lit vertex layout. v4: S16 fog (PixelShaderConstants grows +
 // fog fragment on the TEV path). v5: Mfin multi-texmap (a TEV combining >1 texmap
 // now emits per-texmap samplers + a wider texture bind group under an unchanged
-// key, so a persisted v4 pipeline for such a draw is stale).
-constexpr uint32_t GXCorePipelineConfigVersion = 5;
+// key, so a persisted v4 pipeline for such a draw is stale). v6: a lit draw
+// with per-vertex PNMTXIDX reads per-vertex normal matrices (wider uniform
+// struct under an unchanged key). v7: indirect texturing (ShaderKey/TevStageKey
+// grow IND_CMD/IREF fields). v8: destination alpha (ShaderKey dst_alpha/
+// dst_alpha_value, PipelineKey alpha_blend). v9: signed projective UV divide,
+// Normal/Binormal/Tangent texgen source rows, and mipmap LOD bias.
+constexpr uint32_t GXCorePipelineConfigVersion = 10;
 
 struct PipelineConfig {
   uint32_t version = GXCorePipelineConfigVersion;
@@ -55,8 +60,14 @@ void copy_efb_to_texture(const gxruntime::gxcore::EfbCopyCommand& cmd);
 // format to RGBA8, S13 A3), viewport state, and a queued draw command on the
 // current pass. False = plan not drawable.
 bool submit_draw_plan(const gxruntime::gxcore::DrawPlan& plan);
+// The game invalidated the GX texture cache (BP 0x66): texel hashes taken so
+// far are stale. Hosts call this for each invalidate before the draws after it
+// are submitted (a late call is harmless, an early one costs a rehash).
+void note_texture_invalidate();
 // Drop the texture cache + reset its stats (start of a replay run).
 void reset_texture_cache();
+// Release every GPU object this module holds (gfx::shutdown, before the device).
+void shutdown();
 
 // Texture-cache telemetry (S13 A3): proves the no-reconvert property. `uploads`
 // counts actual decode+upload (cache miss); `hits` counts cache reuse (no
@@ -69,6 +80,8 @@ struct TextureCacheStats {
   unsigned long long hits = 0;
   unsigned long long ci_uploads = 0;
   unsigned long long raw_fallback = 0;
+  // EFB-copy textures dropped because the CPU rewrote their guest RAM.
+  unsigned long long copies_retired = 0;
 };
 const TextureCacheStats& texture_cache_stats();
 

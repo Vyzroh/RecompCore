@@ -1,7 +1,9 @@
+#include <cstdlib>
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "gxruntime/gxcore/shader.hpp"
 
 #include <cstdarg>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -172,15 +174,16 @@ std::string tev_compare(bool vec, std::uint8_t comparison,
     cond = std::string("((tevin_a.r + tevin_a.g*256 + tevin_a.b*65536) ") +
            cmp + " (tevin_b.r + tevin_b.g*256 + tevin_b.b*65536))";
     break;
-  default: // RGB8/A8 componentwise
+  default: // RGB8 (color) / A8 (alpha), componentwise
+    if (!vec) { // A8: the alpha combiner compares .a only
+      cond = std::string("(tevin_a.a ") + cmp + " tevin_b.a)";
+      break;
+    }
     if (comparison == 1)
       return "(" + d + " + (vec3i(1,1,1) - sign(abs(tevin_a.rgb - "
                        "tevin_b.rgb))) * tevin_c.rgb)";
     return "(" + d + " + max(sign(tevin_a.rgb - tevin_b.rgb), vec3i(0,0,0)) "
                      "* tevin_c.rgb)";
-  }
-  if (compare_mode == 3 && !vec) { // A8 uses .a comparison
-    cond = std::string("(tevin_a.a ") + cmp + " tevin_b.a)";
   }
   return "(" + d + " + select(" + zero + ", " + cval + ", " + cond + "))";
 }
@@ -243,11 +246,141 @@ void emit_fog(std::string& out, const ShaderKey& key) {
             "ifog) >> vec3u(8u), prev.a);\n");
 }
 
+// Integer-coordinate texture sample (Dolphin sampleTextureWrapper): `coord` is
+// in texels * 128 (7 fractional bits), normalized by texmap `map`'s size.
+std::string sample_fixpoint(std::uint32_t unit, std::uint32_t map,
+                            const char* coord) {
+  char b[256];
+  std::snprintf(b, sizeof b,
+                "vec4i(round(textureSampleBias(tex%u, samp%u, vec2f(%s) / "
+                "vec2f(psc.texdims[%u].xy * 128), "
+                "f32(extractBits(psc.tex_lod_bias[%uu], %uu, 16u)) / 256.0) "
+                "* 255.0))",
+                unit, unit, coord, map, unit / 2u, (unit & 1u) * 16u);
+  return b;
+}
+
+// Indirect texturing prologue (Dolphin PixelShaderGen: fixpoint_uv per texgen,
+// then one lookup per used indirect stage into iindtex{i} = texel.abg).
+void emit_indirect_prologue(std::string& out, const ShaderKey& key,
+                            bool multi_texmap) {
+  emit(out, "    var alphabump = 0;\n"
+            "    var tevcoord = vec2i(0, 0);\n"
+            "    var wrappedcoord = vec2i(0, 0);\n"
+            "    var tempcoord = vec2i(0, 0);\n");
+  if (key.num_tex_gens == 0)
+    emit(out, "    let fixpoint_uv0 = vec2i(0, 0);\n");
+  for (std::uint32_t i = 0; i < key.num_tex_gens; ++i) {
+    if (key.tex_gens[i].projection != 0u)
+      emitf(out,
+            "    let fixpoint_uv%u = vec2i((in.uv%u.xy / select(in.uv%u.z, "
+            "1.0, in.uv%u.z == 0.0)) * vec2f(psc.texdims[%u].zw * 128));\n",
+            i, i, i, i, i);
+    else
+      emitf(out,
+            "    let fixpoint_uv%u = vec2i(in.uv%u.xy * "
+            "vec2f(psc.texdims[%u].zw * 128));\n",
+            i, i, i);
+  }
+  const std::uint32_t used = indirect_stages_used(key);
+  for (std::uint32_t i = 0; i < 4u; ++i) {
+    if ((used & (1u << i)) == 0u)
+      continue;
+    std::uint32_t texcoord = key.ind_texcoord[i];
+    if (texcoord >= key.num_tex_gens)
+      texcoord = 0; // Dolphin quirk: a missing texcoord reads texcoord 0
+    const std::uint32_t map = key.ind_texmap[i] & 7u;
+    if (key.textured == 0u || key.num_tex_gens == 0u) {
+      emitf(out, "    let iindtex%u = vec3i(0, 0, 0);\n", i);
+      continue;
+    }
+    emitf(out, "    tempcoord = fixpoint_uv%u >> vec2u(psc.indtexscale[%u].%s);\n",
+          texcoord, i / 2u, (i & 1u) ? "zw" : "xy");
+    emitf(out, "    let iindtex%u = %s.abg;\n", i,
+          sample_fixpoint(multi_texmap ? map : 0u, map, "tempcoord").c_str());
+  }
+}
+
+// Per-stage indirect op (Dolphin WriteStage "indirect op"): bump alpha, offset
+// matrix, regular-coord wrap and add-previous, leaving the stage's integer
+// texture coordinate in `tevcoord`.
+void emit_indirect_stage(std::string& out, const ShaderKey& key,
+                         const TevStageKey& s, std::uint32_t n,
+                         std::uint32_t texcoord) {
+  const bool has_ind_stage = s.ind_bt < key.num_ind_stages;
+  if (has_ind_stage && s.ind_bs != 0u) {
+    static const char kAlphaSel[4] = {'x', 'x', 'y', 'z'};
+    static const unsigned kAlphaShift[4] = {0u, 5u, 4u, 3u};
+    emitf(out, "    alphabump = (iindtex%u.%c << %uu) & 248;\n", s.ind_bt,
+          kAlphaSel[s.ind_bs & 3u], kAlphaShift[s.ind_fmt & 3u]);
+  }
+  if (has_ind_stage && s.ind_mtx_index != 0u && s.ind_mtx_id < 3u) {
+    static const unsigned kFmtShift[4] = {0u, 3u, 4u, 5u};
+    const int add = s.ind_fmt == 0u ? -128 : 1;
+    emitf(out,
+          "    let iindtevcrd%u = (iindtex%u >> vec3u(%uu)) + vec3i(%d, %d, %d);\n",
+          n, s.ind_bt, kFmtShift[s.ind_fmt & 3u], (s.ind_bias & 1u) ? add : 0,
+          (s.ind_bias & 2u) ? add : 0, (s.ind_bias & 4u) ? add : 0);
+    const std::uint32_t m = 2u * (s.ind_mtx_index - 1u);
+    if (s.ind_mtx_id == 0u)
+      emitf(out,
+            "    var indtevtrans%u = vec2i(dot(psc.indtexmtx[%u].xyz, iindtevcrd%u), "
+            "dot(psc.indtexmtx[%u].xyz, iindtevcrd%u)) >> vec2u(3u);\n",
+            n, m, n, m + 1u, n);
+    else
+      emitf(out,
+            "    var indtevtrans%u = (fixpoint_uv%u * iindtevcrd%u.%s) >> vec2u(8u);\n",
+            n, texcoord, n, s.ind_mtx_id == 1u ? "xx" : "yy");
+    emitf(out,
+          "    { let w = psc.indtexmtx[%u].w; indtevtrans%u = select("
+          "indtevtrans%u << vec2u(u32(-w)), indtevtrans%u >> vec2u(u32(w)), w >= 0); }\n",
+          m, n, n, n);
+  } else {
+    emitf(out, "    let indtevtrans%u = vec2i(0, 0);\n", n);
+  }
+  // Wrap of the regular coordinate: 0 off, 1..5 = 256..16 texels, 6/7 = 0.
+  auto wrap = [&](std::uint8_t w, char c) {
+    if (w == 0u)
+      emitf(out, "    wrappedcoord.%c = fixpoint_uv%u.%c;\n", c, texcoord, c);
+    else if (w >= 6u)
+      emitf(out, "    wrappedcoord.%c = 0;\n", c);
+    else
+      emitf(out, "    wrappedcoord.%c = fixpoint_uv%u.%c & %d;\n", c, texcoord, c,
+            ((512 >> w) << 7) - 1);
+  };
+  wrap(s.ind_sw, 'x');
+  wrap(s.ind_tw, 'y');
+  if (s.ind_addprev != 0u)
+    emitf(out, "    tevcoord = tevcoord + wrappedcoord + indtevtrans%u;\n", n);
+  else
+    emitf(out, "    tevcoord = wrappedcoord + indtevtrans%u;\n", n);
+  // s24 overflow, as on hardware.
+  emit(out, "    tevcoord = (tevcoord << vec2u(8u)) >> vec2u(8u);\n");
+}
+
 void emit_tev_fragment(std::string& out, const ShaderKey& key) {
   // Single-texmap (<=1 distinct texmap) samples tex0 exactly as before; a
   // multi-texmap TEV (e.g. THP YUV Y/U/V on texmap 0/1/2) samples tex{texmap}.
   const bool multi_texmap = texmap_popcount(used_texmap_mask(key)) > 1u;
-  emit(out, "@fragment\nfn fs_main(in: VertexOut) -> @location(0) vec4f {\n");
+  // A shader with any indirect op runs every stage's texture coordinate on
+  // Dolphin's integer path (fixpoint_uv -> tevcoord); others keep normalized
+  // UVs and byte-identical output.
+  const bool indirect = key_uses_indirect(key);
+  const bool dual_source = key.dst_alpha == 2u;
+  if (key.ztex_op != 0 || dual_source) {
+    emit(out, "struct FragOut {\n");
+    if (dual_source)
+      emit(out, "    @location(0) @blend_src(0) color: vec4f,\n"
+                "    @location(0) @blend_src(1) blend: vec4f,\n");
+    else
+      emit(out, "    @location(0) color: vec4f,\n");
+    if (key.ztex_op != 0)
+      emit(out, "    @builtin(frag_depth) depth: f32,\n");
+    emit(out, "};\n"
+              "@fragment\nfn fs_main(in: VertexOut) -> FragOut {\n");
+  } else {
+    emit(out, "@fragment\nfn fs_main(in: VertexOut) -> @location(0) vec4f {\n");
+  }
   emit(out, "    var prev = psc.colors[0];\n"
             "    var c0 = psc.colors[1];\n"
             "    var c1 = psc.colors[2];\n"
@@ -262,10 +395,18 @@ void emit_tev_fragment(std::string& out, const ShaderKey& key) {
             "    var tevin_d = vec4i(0,0,0,0);\n"
             "    let col0i = vec4i(round(in.color0 * 255.0));\n"
             "    let col1i = vec4i(round(in.color1 * 255.0));\n");
+  if (indirect)
+    emit_indirect_prologue(out, key, multi_texmap);
 
   for (std::uint32_t n = 0; n < key.num_tev_stages; ++n) {
     const TevStageKey& s = key.tev_stages[n];
     emitf(out, "    // TEV stage %u\n", n);
+    if (indirect) {
+      std::uint32_t texcoord = s.tevorders_texcoord;
+      if (texcoord >= key.num_tex_gens)
+        texcoord = 0;
+      emit_indirect_stage(out, key, s, n, texcoord);
+    }
 
     // Rasterized color, if referenced (RASC=10/RASA=11 color; RASA=5 alpha).
     const bool uses_ras =
@@ -275,6 +416,11 @@ void emit_tev_fragment(std::string& out, const ShaderKey& key) {
                             ? "col0i"
                             : s.tevorders_colorchan == 1 ? "col1i"
                                                          : "vec4i(0,0,0,0)";
+      // Bump alpha (RasColorChan 5) and normalized bump alpha (6).
+      if (indirect && s.tevorders_colorchan == 5)
+        src = "vec4i(alphabump)";
+      else if (indirect && s.tevorders_colorchan == 6)
+        src = "vec4i(alphabump | (alphabump >> 5u))";
       emitf(out, "    rastemp = %s.%c%c%c%c;\n", src,
             kRgbaSwizzle[s.ras_swap[0]], kRgbaSwizzle[s.ras_swap[1]],
             kRgbaSwizzle[s.ras_swap[2]], kRgbaSwizzle[s.ras_swap[3]]);
@@ -286,20 +432,33 @@ void emit_tev_fragment(std::string& out, const ShaderKey& key) {
     if (texcoord >= key.num_tex_gens)
       texcoord = 0;
     const std::uint32_t texunit = multi_texmap ? (s.tevorders_texmap & 7u) : 0u;
-    if (s.tevorders_enable != 0 && key.num_tex_gens > 0 && key.textured != 0) {
+    if (indirect && s.tevorders_enable != 0 && key.num_tex_gens > 0 &&
+        key.textured != 0) {
+      const std::uint32_t map = s.tevorders_texmap & 7u;
+      emitf(out, "    rawtextemp = %s;\n",
+            sample_fixpoint(multi_texmap ? map : 0u, map, "tevcoord").c_str());
+      emitf(out, "    textemp = rawtextemp.%c%c%c%c;\n",
+            kRgbaSwizzle[s.tex_swap[0]], kRgbaSwizzle[s.tex_swap[1]],
+            kRgbaSwizzle[s.tex_swap[2]], kRgbaSwizzle[s.tex_swap[3]]);
+    } else if (s.tevorders_enable != 0 && key.num_tex_gens > 0 && key.textured != 0) {
       const bool proj =
           texcoord < kMaxTexGens && key.tex_gens[texcoord].projection != 0u;
       if (proj)
         emitf(out,
-              "    { let uv = in.uv%u.xy / max(in.uv%u.z, 1e-6); "
-              "rawtextemp = vec4i(round(textureSample(tex%u, samp%u, uv) * "
-              "255.0)); }\n",
-              texcoord, texcoord, texunit, texunit);
+              "    { let uv = in.uv%u.xy / select(in.uv%u.z, 1.0, "
+              "in.uv%u.z == 0.0); "
+              "rawtextemp = vec4i(round(textureSampleBias(tex%u, samp%u, uv, "
+              "f32(extractBits(psc.tex_lod_bias[%uu], %uu, 16u)) / 256.0) "
+              "* 255.0)); }\n",
+              texcoord, texcoord, texcoord, texunit, texunit, texunit / 2u,
+              (texunit & 1u) * 16u);
       else
         emitf(out,
               "    { let uv = in.uv%u.xy; rawtextemp = "
-              "vec4i(round(textureSample(tex%u, samp%u, uv) * 255.0)); }\n",
-              texcoord, texunit, texunit);
+              "vec4i(round(textureSampleBias(tex%u, samp%u, uv, "
+              "f32(extractBits(psc.tex_lod_bias[%uu], %uu, 16u)) / 256.0) "
+              "* 255.0)); }\n",
+              texcoord, texunit, texunit, texunit / 2u, (texunit & 1u) * 16u);
       emitf(out, "    textemp = rawtextemp.%c%c%c%c;\n",
             kRgbaSwizzle[s.tex_swap[0]], kRgbaSwizzle[s.tex_swap[1]],
             kRgbaSwizzle[s.tex_swap[2]], kRgbaSwizzle[s.tex_swap[3]]);
@@ -355,16 +514,59 @@ void emit_tev_fragment(std::string& out, const ShaderKey& key) {
   if (last.ac_dest != 0)
     emitf(out, "    prev = vec4i(prev.rgb, %s.a);\n", kTevOutput[last.ac_dest]);
 
+  // The stage chain keeps unclamped 10-bit values; what leaves it is the low 8
+  // bits (Dolphin: `ivec4 prev = frag_output.main & 255`), so the alpha test
+  // sees the wrapped value. A TEV with clamp off and a scaled/biased last alpha
+  // stage (Mario's iris overlay) relies on it.
+  emitf(out, "    prev = prev & vec4i(255, 255, 255, 255);\n");
+
   // Alpha test (Dolphin WriteAlphaTest): discard on failure.
   const std::string c0 = alpha_cond(key.alpha_comp0, "psc.alpha_ref.x");
   const std::string c1 = alpha_cond(key.alpha_comp1, "psc.alpha_ref.y");
   emitf(out, "    if (!( %s%s%s )) { discard; }\n", c0.c_str(),
         kAlphaLogic[key.alpha_logic], c1.c_str());
+  // Dolphin: "an alpha of 1 can pass an alpha test, but doesn't do anything in
+  // blending" (hardware tested).
+  emitf(out, "    if (prev.a == 1) { prev.a = 0; }\n");
+
+  // Z texture (Dolphin PixelShaderGen, after the alpha test): the last
+  // sampled texel, weighted by the format's I_ZBIAS[0], plus the bias,
+  // replaces or offsets the 24-bit depth. Reversed-Z substrate: depth 1 =
+  // GC Z 0 (see emit_fog).
+  if (key.ztex_op != 0) {
+    const char* weights = key.ztex_type == 0   ? "vec4i(0, 0, 0, 1)"
+                          : key.ztex_type == 1 ? "vec4i(1, 0, 0, 256)"
+                                               : "vec4i(65536, 256, 1, 0)";
+    emitf(out,
+          "    var ztexz = i32((1.0 - in.pos.z) * 16777216.0);\n"
+          "    let ztexv = dot(textemp, %s) + psc.alpha_ref.z;\n"
+          "    ztexz = (%s) & 0xFFFFFF;\n",
+          weights, key.ztex_op == 1 ? "ztexv + ztexz" : "ztexv");
+  }
 
   // Fog runs after the alpha test (Dolphin order), modifying prev.rgb only.
   emit_fog(out, key);
 
-  emit(out, "    return vec4f(prev) / 255.0;\n}\n");
+  // Destination alpha writes the BP 0x42 constant as the EFB alpha; the alpha
+  // test above already used the TEV alpha, and a dual-source blend reads it
+  // from the second output.
+  static const bool s_flat = std::getenv("GXCORE_DEBUG_FLAT") != nullptr;
+  char dst_alpha_color[64];
+  std::snprintf(dst_alpha_color, sizeof dst_alpha_color,
+                "vec4f(vec3f(prev.rgb) / 255.0, %u.0 / 255.0)",
+                static_cast<unsigned>(key.dst_alpha_value));
+  const char* color = s_flat          ? "vec4f(1.0, 0.0, 1.0, 1.0)"
+                      : key.dst_alpha ? dst_alpha_color
+                                      : "vec4f(prev) / 255.0";
+  std::string fields = color;
+  if (dual_source)
+    fields += ", vec4f(0.0, 0.0, 0.0, f32(prev.a) / 255.0)";
+  if (key.ztex_op != 0)
+    fields += ", 1.0 - f32(ztexz) / 16777216.0";
+  if (key.ztex_op != 0 || dual_source)
+    emitf(out, "    return FragOut(%s);\n}\n", fields.c_str());
+  else
+    emitf(out, "    return %s;\n}\n", color);
 }
 
 // --- Integer lighting (Dolphin LightingShaderGen port) -----------------------
@@ -514,6 +716,31 @@ bool channel_lit_path(const ShaderKey& k, unsigned j) {
          static_cast<MatSource>(alp.matsource) == MatSource::Register;
 }
 
+bool uses_normal_matrices(const ShaderKey& k) {
+  const bool emit_color1 = k.tev_valid != 0 || [&] {
+    for (std::uint32_t i = 0; i < k.num_tex_gens; ++i)
+      if (static_cast<TexGenType>(k.tex_gens[i].texgentype) == TexGenType::Color1)
+        return true;
+    return false;
+  }();
+  return k.lit_valid != 0 && k.has_pos_mtx_idx != 0 &&
+         (channel_lit_path(k, 0u) || (emit_color1 && channel_lit_path(k, 1u)));
+}
+
+std::size_t vertex_constants_size(const ShaderKey& k) {
+  // Only the per-vertex normal-matrix path reads the trailing normalmatrices
+  // rows; every other shader stops before them, so the upload skips them.
+  return uses_normal_matrices(k) ? sizeof(VertexShaderConstants)
+                                 : offsetof(VertexShaderConstants, normalmatrices);
+}
+
+std::size_t pixel_constants_size(const ShaderKey& k) {
+  // Only shaders with indirect stages read texdims/indtexscale/indtexmtx;
+  // every other TEV shader stops at 256 bytes.
+  return key_uses_indirect(k) ? sizeof(PixelShaderConstants)
+                              : offsetof(PixelShaderConstants, texdims);
+}
+
 std::string generate_wgsl(const ShaderKey& key) {
 
   std::string out;
@@ -526,12 +753,22 @@ std::string generate_wgsl(const ShaderKey& key) {
   // tangent space, so detect demand up front to widen the varyings/uniform/inputs.
   bool needs_color1 = false;
   bool has_emboss = false;
+  bool texgen_uses_normal = false;
+  bool texgen_uses_binormal = false;
+  bool texgen_uses_tangent = false;
   for (std::uint32_t i = 0; i < key.num_tex_gens; ++i) {
     const auto t = static_cast<TexGenType>(key.tex_gens[i].texgentype);
     if (t == TexGenType::Color1)
       needs_color1 = true;
     else if (t == TexGenType::EmbossMap)
       has_emboss = true;
+    const auto row = static_cast<TexSourceRow>(key.tex_gens[i].sourcerow);
+    if (row == TexSourceRow::Normal)
+      texgen_uses_normal = true;
+    else if (row == TexSourceRow::BinormalB)
+      texgen_uses_binormal = true;
+    else if (row == TexSourceRow::BinormalT)
+      texgen_uses_tangent = true;
   }
   // Emboss transforms the light dir into tangent space, so the lights uniform +
   // the NBT binormal/tangent vertex attrs must be present even on an unlit draw.
@@ -569,9 +806,18 @@ std::string generate_wgsl(const ShaderKey& key) {
   // laid out normal, tangent, binormal — skipping one mid-run would misplace a
   // later one). Only emitted when actually used, so formats that carry the
   // attribute keep byte-identical goldens.
-  const bool uses_cached =
-      uses_cached_normal || uses_cached_tangent || uses_cached_binormal;
+  // Per-vertex PNMTXIDX on a lit draw: the normal uses the normal matrix that
+  // pairs with each vertex's position matrix (Dolphin I_NORMALMATRICES
+  // [posidx & 31]), not the current matrix's. Declared after the cached fields,
+  // so those are declared too to keep the offsets.
+  const bool per_vertex_normal_mtx = uses_normal_matrices(key);
+  const bool uses_cached = uses_cached_normal || uses_cached_tangent ||
+                           uses_cached_binormal || per_vertex_normal_mtx;
 
+  // Dual-source blending (destination alpha with a source-alpha color blend)
+  // needs the WGSL extension, which must precede every declaration.
+  if (key.dst_alpha == 2u)
+    emit(out, "enable dual_source_blending;\n");
   emit(out, "// gxcore generated shader (Dolphin VertexShaderGen shape)\n");
   if (needs_uniform_full)
     emit(out, "struct Light {\n"
@@ -597,6 +843,8 @@ std::string generate_wgsl(const ShaderKey& key) {
     emit(out, "    cached_normal: vec4f,\n"
               "    cached_tangent: vec4f,\n"
               "    cached_binormal: vec4f,\n");
+  if (per_vertex_normal_mtx)
+    emit(out, "    normalmatrices: array<vec4f, 32>,\n");
   emit(out, "};\n"
             "@group(1) @binding(0) var<uniform> vsc: VertexShaderConstants;\n");
   if (tev) {
@@ -611,7 +859,12 @@ std::string generate_wgsl(const ShaderKey& key) {
               "    fogi: vec4i,\n"
               "    fogf: vec4f,\n"
               "    fogrange: array<vec4f, 3>,\n"
-              "};\n"
+              "    tex_lod_bias: vec4i,\n");
+    if (key_uses_indirect(key))
+      emit(out, "    texdims: array<vec4i, 8>,\n"
+                "    indtexscale: array<vec4i, 2>,\n"
+                "    indtexmtx: array<vec4i, 6>,\n");
+    emit(out, "};\n"
               "@group(2) @binding(0) var<uniform> psc: PixelShaderConstants;\n");
   }
   if (key.textured != 0) {
@@ -646,13 +899,13 @@ std::string generate_wgsl(const ShaderKey& key) {
             "    @location(5) rawtex1: vec2f,\n"
             "    @location(6) rawtex2: vec2f,\n"
             "    @location(7) rawtex3: vec2f,\n");
-  if ((lit || emit_nbt) && has_normal)
+  if ((lit || emit_nbt || texgen_uses_normal) && has_normal)
     emit(out, "    @location(8) rawnormal: vec3f,\n");
   if (key.has_tex_mtx_idx != 0)
     emit(out, "    @location(9) texmtxidx: u32,\n");
-  if (emit_nbt && has_binormal)
+  if ((emit_nbt || texgen_uses_binormal) && has_binormal)
     emit(out, "    @location(10) rawbinormal: vec3f,\n");
-  if (emit_nbt && has_tangent)
+  if ((emit_nbt || texgen_uses_tangent) && has_tangent)
     emit(out, "    @location(11) rawtangent: vec3f,\n");
   emit(out, "};\n");
 
@@ -712,7 +965,14 @@ std::string generate_wgsl(const ShaderKey& key) {
     // light the input carries no normal (register-material-only path), so seed a
     // constant — dolphin_calculate_lighting_chn only reads it inside a light and
     // there are none, leaving the material term intact.
-    if (lit)
+    if (per_vertex_normal_mtx)
+      emitf(out, "    let normidx = posidx & 31;\n"
+                 "    let _normal = normalize(vec3f("
+                 "dot(vsc.normalmatrices[normidx].xyz, %s), "
+                 "dot(vsc.normalmatrices[normidx + 1].xyz, %s), "
+                 "dot(vsc.normalmatrices[normidx + 2].xyz, %s)));\n",
+            normal_in, normal_in, normal_in);
+    else if (lit)
       emitf(out, "    let _normal = normalize(vec3f("
                  "dot(vsc.posnormalmatrix[3].xyz, %s), "
                  "dot(vsc.posnormalmatrix[4].xyz, %s), "
@@ -748,6 +1008,15 @@ std::string generate_wgsl(const ShaderKey& key) {
     const auto row = static_cast<TexSourceRow>(tg.sourcerow);
     if (row == TexSourceRow::Geom) {
       emit(out, "        coord = vec4f(in.rawpos, 1.0);\n");
+    } else if (row == TexSourceRow::Normal) {
+      if (has_normal)
+        emit(out, "        coord = vec4f(in.rawnormal, 1.0);\n");
+    } else if (row == TexSourceRow::BinormalT) {
+      if (has_tangent)
+        emit(out, "        coord = vec4f(in.rawtangent, 1.0);\n");
+    } else if (row == TexSourceRow::BinormalB) {
+      if (has_binormal)
+        emit(out, "        coord = vec4f(in.rawbinormal, 1.0);\n");
     } else if (tg.sourcerow >= static_cast<std::uint8_t>(TexSourceRow::Tex0) &&
                tg.sourcerow <
                    static_cast<std::uint8_t>(TexSourceRow::Tex0) + 4u) {
@@ -760,8 +1029,7 @@ std::string generate_wgsl(const ShaderKey& key) {
               texnum, texnum);
       }
     }
-    // Other source rows (normal/colors/binormals, tex4-7) are outside the
-    // slice; the plan builder counted them and coord stays the default.
+    // Other source rows (colors, tex4-7) keep the default coord.
     if (tg.inputform == 0u) // AB11
       emit(out, "        coord.z = 1.0;\n");
     const auto tgtype = static_cast<TexGenType>(tg.texgentype);
@@ -839,16 +1107,33 @@ std::string generate_wgsl(const ShaderKey& key) {
     emit_tev_fragment(out, key);
     return out;
   }
-  emit(out, "@fragment\nfn fs_main(in: VertexOut) -> @location(0) vec4f {\n");
+  if (key.dst_alpha == 2u)
+    emit(out, "struct FragOut {\n"
+              "    @location(0) @blend_src(0) color: vec4f,\n"
+              "    @location(0) @blend_src(1) blend: vec4f,\n"
+              "};\n"
+              "@fragment\nfn fs_main(in: VertexOut) -> FragOut {\n");
+  else
+    emit(out, "@fragment\nfn fs_main(in: VertexOut) -> @location(0) vec4f {\n");
   emit(out, "    var prev = in.color0;\n");
   if (key.textured != 0) {
     if (key.num_tex_gens > 0 && key.tex_gens[0].projection != 0u) {
-      emit(out, "    let uv = in.uv0.xy / max(in.uv0.z, 1e-6);\n");
+      emit(out, "    let uv = in.uv0.xy / select(in.uv0.z, 1.0, in.uv0.z == 0.0);\n");
     } else {
       emit(out, "    let uv = in.uv0.xy;\n");
     }
     emit(out, "    prev = textureSample(tex0, samp0, uv);\n");
   }
+  // Destination alpha (see the TEV fragment).
+  if (key.dst_alpha == 2u) {
+    emitf(out, "    return FragOut(vec4f(prev.rgb, %u.0 / 255.0), "
+               "vec4f(0.0, 0.0, 0.0, prev.a));\n}\n",
+          static_cast<unsigned>(key.dst_alpha_value));
+    return out;
+  }
+  if (key.dst_alpha != 0)
+    emitf(out, "    prev.a = %u.0 / 255.0;\n",
+          static_cast<unsigned>(key.dst_alpha_value));
   emit(out, "    return prev;\n}\n");
   return out;
 }

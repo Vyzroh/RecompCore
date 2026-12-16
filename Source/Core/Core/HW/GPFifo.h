@@ -21,6 +21,8 @@ constexpr u32 GATHER_PIPE_PHYSICAL_ADDRESS = 0x0C008000;
 constexpr u32 GATHER_PIPE_SIZE = 32;
 constexpr u32 GATHER_PIPE_EXTRA_SIZE = GATHER_PIPE_SIZE * 16;
 
+using FifoTapCallback = void (*)(const u8* bytes, u32 size, void* user);
+
 class GPFifoManager final
 {
 public:
@@ -29,6 +31,9 @@ public:
   // Init
   void Init();
   void DoState(PointerWrap& p);
+
+  // Optional raw CP FIFO tap called for each 32-byte burst copied to the CP FIFO.
+  void SetFifoTap(FifoTapCallback callback, void* user = nullptr);
 
   // ResetGatherPipe
   void ResetGatherPipe();
@@ -58,6 +63,9 @@ private:
 
   // More room for the fastmodes
   alignas(GATHER_PIPE_SIZE) u8 m_gather_pipe[GATHER_PIPE_EXTRA_SIZE]{};
+
+  FifoTapCallback m_fifo_tap = nullptr;
+  void* m_fifo_tap_user = nullptr;
 
   Core::System& m_system;
 };

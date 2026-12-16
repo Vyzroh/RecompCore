@@ -11,6 +11,7 @@
 
 #include "gxruntime/aurora_recomp/guest_memory.hpp"
 #include "dolgx_replay_pixels.hpp"
+#include "gxcore_frame.hpp"
 
 #include "gxruntime/aurora_backend.h"
 #include "gxruntime/aurora_recomp/retail_gx_frontend.hpp"
@@ -21,7 +22,9 @@
 
 #include <aurora/gfx.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #ifdef _WIN32
@@ -42,6 +45,8 @@ static inline int unsetenv(const char* name) { return _putenv_s(name, ""); }
 extern "C" {
 void aurora_backend_present(void);
 bool aurora_backend_should_quit(void);
+void aurora_backend_configure_vi(u32 tv_mode, u16 fb_width, u16 efb_height,
+                                 u16 xfb_height, u16 vi_width, u16 vi_height);
 }
 
 namespace {
@@ -49,51 +54,29 @@ namespace {
 namespace trace = gxruntime::aurora_recomp::trace;
 namespace ar = gxruntime::aurora_recomp;
 namespace gxc = gxruntime::gxcore;
-
-constexpr std::uint64_t kFnvBasis = 1469598103934665603ull;
-constexpr std::uint64_t kFnvPrime = 1099511628211ull;
-
-std::uint64_t fnv1a(const std::uint8_t* data, std::size_t size) {
-  std::uint64_t hash = kFnvBasis;
-  for (std::size_t i = 0; i < size; ++i) {
-    hash ^= data[i];
-    hash *= kFnvPrime;
-  }
-  return hash;
-}
+namespace frame = gxruntime::aurora_recomp::gxcore_frame;
 
 struct CoreContext {
   gxruntime::aurora_recomp::GuestMemory mem;
   unsigned long long submitted = 0;
   unsigned long long submit_rejected = 0;
+  // Last display copy (XFB) of the open frame; see frame::crop_to_xfb.
+  bool have_xfb = false;
+  gxruntime::gxcore::EfbCopyCommand xfb;
+  // The frontend's GX state, to pass its texture invalidates on to the renderer.
+  const DolGxRecompState* gx = nullptr;
+  std::uint32_t invalidates_seen = 0;
 };
-
-bool mem1_resolver(void* user, u32 address, u32 size,
-                   DolGuestAddressSpace space, DolGuestResourceKind resource,
-                   DolGuestResolvedRange* out) {
-  auto* ctx = static_cast<CoreContext*>(user);
-  if (out == nullptr || size == 0u)
-    return false;
-  u32 available = 0;
-  std::uint8_t* data =
-      ctx->mem.at(dol_gx_recomp_guest_to_physical(address), size, &available);
-  if (data == nullptr)
-    return false;
-  *out = {
-      .data = data,
-      .address = address,
-      .size = size,
-      .available = available,
-      .space = space,
-      .resource = resource,
-  };
-  return true;
-}
 
 void plan_observer(const gxc::DrawPlan& plan, void* user) {
   auto* ctx = static_cast<CoreContext*>(user);
   if (!plan.ok)
     return; // skip reasons are tallied in the sink's gap counters
+  if (ctx->gx != nullptr &&
+      ctx->gx->texture_invalidate_count != ctx->invalidates_seen) {
+    ctx->invalidates_seen = ctx->gx->texture_invalidate_count;
+    aurora::gfx::gxcore::note_texture_invalidate();
+  }
   if (aurora::gfx::gxcore::submit_draw_plan(plan))
     ++ctx->submitted;
   else
@@ -103,53 +86,16 @@ void plan_observer(const gxc::DrawPlan& plan, void* user) {
 // EFB copy-to-texture: resolve the current EFB into a texture at the
 // copy destination so later binds sample it (the sink flushed the pending draw
 // first, so the pass holds the copied geometry).
-void copy_observer(const gxc::EfbCopyCommand& cmd, void* /*user*/) {
+void copy_observer(const gxc::EfbCopyCommand& cmd, void* user) {
+  if (cmd.format == 0xFu) {
+    auto* ctx = static_cast<CoreContext*>(user);
+    ctx->xfb = cmd;
+    ctx->have_xfb = true;
+  }
   aurora::gfx::gxcore::copy_efb_to_texture(cmd);
 }
 
-void print_gap_counters(const gxc::GapCounters& c) {
-  std::fprintf(stderr,
-               "dolgx_replay: gxcore plans=%llu skipped=%llu cull_all=%llu "
-               "efb_copies=%llu (depth %llu, display %llu)\n",
-               c.draws_planned, c.draws_skipped, c.cull_all_draws,
-               c.efb_copies, c.efb_copy_depth, c.efb_display_copies);
-  struct {
-    const char* name;
-    unsigned long long value;
-  } gaps[] = {
-      {"missing_vcd", c.missing_vcd},
-      {"vertex_decode_failures", c.vertex_decode_failures},
-      {"unsupported_texgen", c.unsupported_texgen},
-      {"per_vertex_tex_mtx", c.per_vertex_tex_mtx},
-      {"unresolved_tex_matrix", c.unresolved_tex_matrix},
-      {"normals_ignored", c.normals_ignored},
-      {"lighting_ignored", c.lighting_ignored},
-      {"tlut_texture", c.tlut_texture},
-      {"alpha_compare_ignored", c.alpha_compare_ignored},
-      {"efb_copy_ignored", c.efb_copy_ignored},
-      {"fog_ignored", c.fog_ignored},
-      {"indirect_ignored", c.indirect_ignored},
-      {"logic_op_ignored", c.logic_op_ignored},
-  };
-  for (const auto& gap : gaps) {
-    if (gap.value != 0)
-      std::fprintf(stderr, "dolgx_replay: gxcore GAP %s=%llu\n", gap.name,
-                   gap.value);
-  }
-}
 
-std::string frontend_error_detail(const ar::RetailGxFrontend& frontend) {
-  char buf[160];
-  std::snprintf(buf, sizeof buf,
-                "%s (opcode=0x%02X offset=%zu detail=%u,%u,%u,%u)",
-                frontend.last_error() != nullptr ? frontend.last_error()
-                                                 : "unknown",
-                static_cast<unsigned>(frontend.last_error_opcode()),
-                frontend.last_error_offset(), frontend.last_error_a(),
-                frontend.last_error_b(), frontend.last_error_c(),
-                frontend.last_error_d());
-  return buf;
-}
 
 } // namespace
 
@@ -172,10 +118,20 @@ int dolgx_replay_core_main(const char* trace_path,
   CoreContext ctx;
   ctx.mem.reset(header.mem1_size);
 
+  // Render size of the frame buffer; DOLGX_WINDOW=640x480 renders at Dolphin's
+  // 1x internal resolution (then the XFB crop is an exact copy).
+  unsigned window_w = 1024, window_h = 768;
+  if (const char* v = std::getenv("DOLGX_WINDOW")) {
+    unsigned w = 0, h = 0;
+    if (std::sscanf(v, "%ux%u", &w, &h) == 2 && w != 0u && h != 0u) {
+      window_w = w;
+      window_h = h;
+    }
+  }
   const AuroraBackendConfig config = {
       .app_name = "dolgx_replay",
-      .window_width = 1024,
-      .window_height = 768,
+      .window_width = window_w,
+      .window_height = window_h,
       .vsync = false,
       .allow_texture_dumps = false,
       .info_logging = false,
@@ -188,6 +144,8 @@ int dolgx_replay_core_main(const char* trace_path,
     std::fprintf(stderr, "dolgx_replay: aurora initialization failed\n");
     return 2;
   }
+  aurora_backend_configure_vi(0, static_cast<u16>(frame::kLogicalEfbWidth),
+                              static_cast<u16>(frame::kLogicalEfbHeight), 456, 640, 480);
   aurora::gfx::gxcore::reset_texture_cache();
 
   // The gxcore path re-decodes everything from the trace stream itself; no
@@ -195,9 +153,11 @@ int dolgx_replay_core_main(const char* trace_path,
   // and dff-converted traces carry their own initial state by construction.
   ar::RetailGxFrontend frontend;
   DolGuestAddressResolver resolver;
-  dol_guest_address_resolver_init_callback(&resolver, mem1_resolver, &ctx);
+  dol_guest_address_resolver_init_callback(&resolver,
+                                           frame::guest_memory_resolver, &ctx.mem);
   frontend.reset(&resolver);
   frontend.set_packet_drain_enabled(true);
+  ctx.gx = &frontend.state();
 
   gxc::GxCoreSink sink;
   sink.set_guest_resolver(&frontend.state().resolver);
@@ -242,8 +202,21 @@ int dolgx_replay_core_main(const char* trace_path,
       fail("EFB readback never completed");
       return;
     }
+    // Frames line up with Dolphin's: the XFB, not the whole target. The old
+    // whole-target image stays available with DOLGX_FRAME=raw.
+    static const bool raw_frames = [] {
+      const char* v = std::getenv("DOLGX_FRAME");
+      return v != nullptr && std::strcmp(v, "raw") == 0;
+    }();
+    std::vector<std::uint8_t> xfb_pixels;
+    if (!raw_frames && ctx.have_xfb && ctx.xfb.width != 0u &&
+        ctx.xfb.height != 0u) {
+      xfb_pixels = frame::crop_to_xfb(rgba, width, height, ctx.xfb, width, height);
+      rgba = xfb_pixels.data();
+    }
+    ctx.have_xfb = false;
     const std::uint64_t hash =
-        fnv1a(rgba, static_cast<std::size_t>(width) * height * 4u);
+        frame::fnv1a(rgba, static_cast<std::size_t>(width) * height * 4u);
     char line[96];
     std::snprintf(line, sizeof line, "frame %u pixels %ux%u fnv %016llx",
                   current_frame, width, height,
@@ -293,7 +266,7 @@ int dolgx_replay_core_main(const char* trace_path,
         bytes[i] =
             static_cast<std::uint8_t>(value >> ((size - 1u - i) * 8u));
       if (!frontend.write_fifo({bytes, size}) || !frontend.flush(&sink)) {
-        fail("frontend rejected FIFO: " + frontend_error_detail(frontend));
+        fail("frontend rejected FIFO: " + frame::frontend_error_detail(frontend));
         break;
       }
       break;
@@ -307,7 +280,7 @@ int dolgx_replay_core_main(const char* trace_path,
       }
       if (!frontend.write_display_list(bytes, &sink)) {
         fail("frontend rejected display list: " +
-             frontend_error_detail(frontend));
+             frame::frontend_error_detail(frontend));
         break;
       }
       break;
@@ -363,7 +336,7 @@ int dolgx_replay_core_main(const char* trace_path,
                  "dolgx_replay: trace ends mid-record (interrupted "
                  "recording); replayed the complete prefix\n");
 
-  print_gap_counters(sink.counters());
+  frame::print_gap_counters("dolgx_replay", sink.counters());
   std::fprintf(stderr, "dolgx_replay: gxcore submitted=%llu rejected=%llu\n",
                ctx.submitted, ctx.submit_rejected);
   const auto& tex = aurora::gfx::gxcore::texture_cache_stats();

@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <concepts>
 
 #include "Common/Assert.h"
@@ -20,6 +21,18 @@ namespace OpcodeDecoder
 {
 // Global flag to signal if FifoRecorder is active.
 extern bool g_record_fifo_data;
+
+// Scan-only mode, for hosts that render the FIFO elsewhere (the SMG2 runner's
+// --gxcore with the Null backend). RunFifo<false> then only keeps what the CPU
+// can observe: CP state (for command sizes), bpmem (with BP_MASK), PE draw done
+// and tokens, and display list recursion. Vertex loading, XF, texture/TLUT
+// loads, EFB copies and clears are skipped. Off by default; set before or
+// between RunFifo calls.
+extern std::atomic<bool> g_scan_only;
+inline bool IsScanOnly()
+{
+  return g_scan_only.load(std::memory_order_relaxed);
+}
 
 enum class Opcode
 {

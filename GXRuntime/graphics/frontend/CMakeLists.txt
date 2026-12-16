@@ -87,6 +87,11 @@ if(BUILD_TESTING)
         PRIVATE
             GXRuntime::retail_gx_frontend
     )
+    # The tests keep several full frontend/GX state objects on the stack;
+    # MSVC's 1 MB default stack is too small for them.
+    if(MSVC)
+        target_link_options(aurora_recomp_frontend_tests PRIVATE /STACK:16777216)
+    endif()
     add_test(NAME aurora_recomp_frontend_tests
              COMMAND aurora_recomp_frontend_tests)
 

@@ -18,6 +18,7 @@
 #include "VideoCommon/FrameDumper.h"
 #include "VideoCommon/FramebufferManager.h"
 #include "VideoCommon/OnScreenUI.h"
+#include "VideoCommon/OpcodeDecoding.h"
 #include "VideoCommon/PostProcessing.h"
 #include "VideoCommon/VertexManagerBase.h"
 #include "VideoCommon/VideoConfig.h"
@@ -165,10 +166,59 @@ bool Presenter::FetchXFB(u32 xfb_addr, u32 fb_width, u32 fb_stride, u32 fb_heigh
   return old_xfb_id == m_last_xfb_id;
 }
 
+void Presenter::NoteScanXFBCopy(u32 addr)
+{
+  ++m_scan_xfb_seq;
+  ScanXFBCopy* slot = &m_scan_xfb_copies[0];
+  for (auto& copy : m_scan_xfb_copies)
+  {
+    if (copy.addr == addr)
+    {
+      slot = &copy;
+      break;
+    }
+    if (copy.seq < slot->seq)
+      slot = &copy;
+  }
+  slot->addr = addr;
+  slot->seq = m_scan_xfb_seq;
+}
+
+bool Presenter::FetchScanXFB(u32 xfb_addr, u32 fb_width, u32 fb_stride, u32 fb_height, u64 ticks)
+{
+  ReleaseXFBContentLock();
+  m_xfb_entry.reset();
+  const u64 old_xfb_id = m_last_xfb_id;
+  if (fb_width == 0 || fb_height == 0)
+  {
+    m_xfb_rect = MathUtil::Rectangle<int>();
+    m_last_xfb_id = std::numeric_limits<u64>::max();
+  }
+  else
+  {
+    // An address that was never copied to counts as one unchanging frame.
+    u64 id = std::numeric_limits<u64>::max() - 1;
+    for (const auto& copy : m_scan_xfb_copies)
+    {
+      if (copy.seq != 0 && copy.addr == xfb_addr)
+        id = copy.seq;
+    }
+    m_last_xfb_id = id;
+  }
+  m_last_xfb_addr = xfb_addr;
+  m_last_xfb_ticks = ticks;
+  m_last_xfb_width = fb_width;
+  m_last_xfb_stride = fb_stride;
+  m_last_xfb_height = fb_height;
+  return old_xfb_id == m_last_xfb_id;
+}
+
 void Presenter::ViSwap(u32 xfb_addr, u32 fb_width, u32 fb_stride, u32 fb_height, u64 ticks,
                        TimePoint presentation_time)
 {
-  bool is_duplicate = FetchXFB(xfb_addr, fb_width, fb_stride, fb_height, ticks);
+  bool is_duplicate = OpcodeDecoder::IsScanOnly() ?
+                          FetchScanXFB(xfb_addr, fb_width, fb_stride, fb_height, ticks) :
+                          FetchXFB(xfb_addr, fb_width, fb_stride, fb_height, ticks);
 
   PresentInfo present_info{
       .present_count = m_present_count++,

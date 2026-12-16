@@ -72,6 +72,8 @@ float avg_diff(const uint8_t* lhs, const uint8_t* rhs, uint32_t width, uint32_t 
   return static_cast<float>(std::sqrt(diffSum / sampleCount) / 2.56);
 }
 
+} // namespace
+
 /**
  * Attempts to detect whether the mipmaps of a texture are manually-authored, which is sometimes used for mipmap-based
  * distance effects. This is achieved by downscaling the mipmaps using a box filter and comparing the average pixel
@@ -82,10 +84,12 @@ bool arb_mip_check(uint32_t width, uint32_t height, uint32_t mips, ArrayRef<uint
     return false;
   }
 
-  std::array<const uint8_t*, 10> levels{};
-  std::array<uint32_t, 10> widths{};
-  std::array<uint32_t, 10> heights{};
-  CHECK(mips <= levels.size(), "arb_mip_check: unsupported mip count {}", mips);
+  std::array<const uint8_t*, 12> levels{};
+  std::array<uint32_t, 12> widths{};
+  std::array<uint32_t, 12> heights{};
+  if (mips > levels.size()) {
+    mips = static_cast<uint32_t>(levels.size());
+  }
 
   size_t offset = 0;
   for (uint32_t mip = 0; mip < mips; ++mip) {
@@ -108,7 +112,6 @@ bool arb_mip_check(uint32_t width, uint32_t height, uint32_t mips, ArrayRef<uint
   }
   return (totalDiff / static_cast<float>(mips - 1)) > kArbMipThreshold;
 }
-} // namespace
 
 // http://www.mindcontrol.org/~hplus/graphics/expand-bits.html
 template <uint8_t v>

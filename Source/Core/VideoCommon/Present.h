@@ -42,6 +42,10 @@ public:
   void SetNextSwapEstimatedTime(u64 ticks, TimePoint host_time);
 
   void Present(PresentInfo* present_info = nullptr);
+  // OpcodeDecoder scan-only mode: a display copy to addr happened (no
+  // texture). ViSwap uses this instead of the texture cache to tell new
+  // frames from duplicates. Called on the thread that runs the FIFO.
+  void NoteScanXFBCopy(u32 addr);
   void ClearLastXfbId() { m_last_xfb_id = std::numeric_limits<u64>::max(); }
 
   bool Initialize();
@@ -113,6 +117,8 @@ private:
   // Fetches the XFB texture from the texture cache.
   // Returns true the contents have changed since last time
   bool FetchXFB(u32 xfb_addr, u32 fb_width, u32 fb_stride, u32 fb_height, u64 ticks);
+  // Scan-only counterpart of FetchXFB (see NoteScanXFBCopy).
+  bool FetchScanXFB(u32 xfb_addr, u32 fb_width, u32 fb_stride, u32 fb_height, u64 ticks);
 
   void ProcessFrameDumping(u64 ticks) const;
 
@@ -157,6 +163,15 @@ private:
 
   // Tracking of XFB textures so we don't render duplicate frames.
   u64 m_last_xfb_id = std::numeric_limits<u64>::max();
+
+  // Scan-only mode: last display copy per XFB address (small, games use 2-3).
+  struct ScanXFBCopy
+  {
+    u32 addr = 0;
+    u64 seq = 0;
+  };
+  std::array<ScanXFBCopy, 8> m_scan_xfb_copies{};
+  u64 m_scan_xfb_seq = 0;
 
   // These will be set on the first call to SetSuggestedWindowSize.
   int m_last_window_request_width = 0;

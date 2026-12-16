@@ -5,6 +5,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <memory>
 #include <span>
 #include <vector>
 
@@ -14,7 +16,11 @@ extern "C" {
 
 namespace gxruntime::aurora_recomp {
 
+// The transform state captured at draw time. Draws between two XF loads share
+// one snapshot (same `serial`); current_pn_matrix and payload_pn_matrix_mask
+// are per draw and are kept in the draw record instead.
 struct DrawTransformSnapshot {
+  std::uint32_t serial = 0;
   std::uint32_t transform_flags = 0;
   std::uint32_t current_pn_matrix = 0;
   std::uint32_t payload_pn_matrix_mask = 0;
@@ -60,6 +66,10 @@ public:
                     std::uint8_t stride);
   bool load_cp_reg(std::uint8_t reg, std::uint32_t value);
   void set_packet_drain_enabled(bool enabled);
+  // Keep a copy of the raw FIFO commands and a FIFO_BYTES trace event for each
+  // (the default). A live host that does not read them turns this off: the
+  // sinks ignore stream packets, and the copy is one more pass over the data.
+  void set_fifo_recording(bool enabled) { fifo_recording_ = enabled; }
 
   // Read-only tap on the decode event stream (histograms): invoked
   // for every trace event a successful flush/write_display_list/replay_fifo
@@ -81,6 +91,14 @@ public:
   bool write_display_list(std::span<const std::uint8_t> bytes,
                           AuroraRenderSink* sink = nullptr);
   std::size_t pending_fifo_size() const { return fifo_buffer_.size(); }
+  // Live-stream recovery after flush() failed (gxlive): the FIFO has no sync
+  // markers, so drop the failed top-level command (its whole length when the
+  // parser knew it, else one byte, as Dolphin's opcode decoder skips an
+  // unknown opcode) together with the trace events it left half recorded,
+  // then emit the events of the commands before it that did parse. Returns
+  // the bytes dropped; 0 when the failure was in the sink, not the parser
+  // (its pending events are dropped instead so none is submitted twice).
+  std::size_t skip_failed_command(AuroraRenderSink* sink);
 
   bool replay_fifo(std::span<const std::uint8_t> bytes,
                    AuroraRenderSink* sink = nullptr);
@@ -118,6 +136,7 @@ private:
                    std::uint16_t vertex_count,
                    std::size_t command_offset);
   bool emit_new_packets(AuroraRenderSink& sink, std::uint32_t first_event);
+  bool emit_packets(AuroraRenderSink& sink, std::uint32_t first_event);
   void drain_emitted_packets(std::uint32_t emitted_count);
 
   DolGxRecompState state_{};
@@ -127,11 +146,77 @@ private:
   // references its own bytes; cleared on full drain/reset. Each element is its
   // own buffer, so the outer vector reallocating during parse does not move the
   // inner heap storage the emitted packets point at.
-  std::vector<std::vector<std::uint8_t>> draw_payload_queue_;
-  std::vector<DrawTransformSnapshot> draw_transform_queue_;
-  std::size_t draw_payload_head_ = 0;
-  std::size_t draw_transform_head_ = 0;
+  struct DrawRecord {
+    std::uint32_t snapshot = 0; // index into snapshots_
+    std::uint32_t current_pn_matrix = 0;
+    std::uint32_t payload_pn_matrix_mask = 0;
+    std::uint32_t payload_offset = 0; // into payload_arena_
+    std::uint32_t payload_size = 0;
+  };
+  std::vector<DrawRecord> draw_queue_;
+  // Raw vertex bytes of every queued draw back to back. Packets point into it
+  // while they are submitted, so it must not grow during an emit. Growing never
+  // clears the new bytes (a vector's resize would), and an append is one copy.
+  class PayloadArena {
+  public:
+    std::size_t size() const { return size_; }
+    const std::uint8_t* data() const { return data_.get(); }
+    void clear() { size_ = 0; }
+    void shrink_to(std::size_t size) {
+      if (size < size_)
+        size_ = size;
+    }
+    void append(const std::uint8_t* bytes, std::size_t count) {
+      if (size_ + count > capacity_) {
+        std::size_t capacity = capacity_ != 0u ? capacity_ : 4096u;
+        while (capacity < size_ + count)
+          capacity *= 2u;
+        std::unique_ptr<std::uint8_t[]> grown(new std::uint8_t[capacity]);
+        if (size_ != 0u)
+          std::memcpy(grown.get(), data_.get(), size_);
+        data_ = std::move(grown);
+        capacity_ = capacity;
+      }
+      std::memcpy(data_.get() + size_, bytes, count);
+      size_ += count;
+    }
+
+  private:
+    std::unique_ptr<std::uint8_t[]> data_;
+    std::size_t size_ = 0;
+    std::size_t capacity_ = 0;
+  };
+  PayloadArena payload_arena_;
+  std::vector<DrawTransformSnapshot> snapshots_;
+  std::uint32_t snapshot_generation_ = 0; // state_.transform_generation of snapshots_.back()
+  std::size_t draw_head_ = 0;
+  bool fifo_recording_ = true;
+  // Packets are rebuilt in place: a RenderPacket is several KB, almost all of it
+  // the draw snapshot, and most events are not draws. draw_packet_ keeps the
+  // transform snapshot of the last draw (draw_packet_serial_); other_packet_'s
+  // draw part stays zero.
+  RenderPacket draw_packet_{};
+  RenderPacket other_packet_{};
+  std::uint32_t draw_packet_serial_ = 0;
+  // Per CP array: a resolve of [physical_base, +available) that succeeded, so a
+  // draw whose span fits is known to resolve without asking the resolver again.
+  struct ArrayResolveCache {
+    std::uint32_t base = 0;
+    std::uint32_t available = 0; // 0 = nothing cached
+  };
+  ArrayResolveCache array_resolve_[DOL_GX_RECOMP_CP_ARRAY_COUNT]{};
   void notify_events(std::uint32_t first_event);
+
+  // Start of the command being parsed (stream order) for skip_failed_command:
+  // the top-level command's offset and size (0 = not known yet), and the
+  // trace/payload/FIFO-record fill before the innermost command began.
+  std::size_t command_pos_ = 0;
+  std::size_t command_size_ = 0;
+  std::uint32_t command_trace_mark_ = 0;
+  std::size_t command_draw_mark_ = 0;    // draw_queue_ size
+  std::size_t command_payload_mark_ = 0; // payload_arena_ size
+  std::uint32_t command_fifo_mark_ = 0;
+  bool parse_failed_ = false;
 
   bool packet_drain_enabled_ = false;
   std::uint64_t zero_vertex_draws_ = 0;

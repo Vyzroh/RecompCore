@@ -30,9 +30,13 @@ ConsumingAuroraRenderSink::array(std::uint32_t index) const {
 void ConsumingAuroraRenderSink::reset() {
   for (auto& binding : arrays_)
     binding = ConsumedArrayBinding{};
+  active_array_mask_ = 0;
   bound_texture_ = ConsumedTexture{};
   for (auto& t : bound_textures_)
     t = ConsumedTexture{};
+  ++texture_serial_;
+  for (auto& memo : array_resolve_)
+    memo = ArrayResolveMemo{};
   cull_all_ = false;
   draws_.clear();
   total_draws_ = 0;
@@ -62,6 +66,47 @@ void ConsumingAuroraRenderSink::reset() {
   failed_packet_ = {};
 }
 
+namespace {
+bool same_texture(const ConsumedTexture& a, const ConsumedTexture& b) {
+  return a.valid == b.valid && a.slot == b.slot && a.address == b.address &&
+         a.size == b.size && a.format == b.format && a.width == b.width &&
+         a.height == b.height && a.resolved == b.resolved &&
+         a.host_data == b.host_data && a.host_available == b.host_available &&
+         a.has_tlut == b.has_tlut && a.tlut_address == b.tlut_address &&
+         a.tlut_format == b.tlut_format && a.tlut_entries == b.tlut_entries &&
+         a.tlut_host_data == b.tlut_host_data &&
+         a.tlut_host_available == b.tlut_host_available;
+}
+} // namespace
+
+bool ConsumingAuroraRenderSink::add_indexed_span(const RenderIndexedSpan& span) {
+  ++indexed_span_count_;
+  if (span.size == 0u || span.count == 0u)
+    return false;
+  // A CP array is only READ when its attr is indexed in the VCD; the
+  // frontend emits exactly one INDEXED_SPAN per read array, immediately
+  // AFTER the draw it belongs to. So a draw's real array inputs are its
+  // spans, not every bound array. Append the read array to the most recent
+  // draw and resolve its exact byte span.
+  if (!draws_.empty() && span.index < kArrayCount) {
+    ConsumedDraw& draw = draws_.back();
+    const ConsumedArrayBinding& binding = arrays_[span.index];
+    if (draw.array_input_count < ConsumedDraw::kMaxArrays) {
+      ConsumedArrayInput& input = draw.arrays[draw.array_input_count++];
+      input.attr = span.index;
+      input.base = binding.base;
+      input.stride = binding.stride;
+      input.indexed = true;
+      input.span_size = span.size;
+      input.vertex_offset = span.vertex_offset;
+      input.index_size = span.index_size;
+      input.element_size = span.element_size;
+      tally_array_input(resolve_array_input(input));
+    }
+  }
+  return true;
+}
+
 bool ConsumingAuroraRenderSink::submit_packet(const RenderPacket& packet) {
   if (has_last_sequence_ && packet.sequence <= last_sequence_)
     return fail("non-monotonic packet sequence", packet);
@@ -82,12 +127,14 @@ bool ConsumingAuroraRenderSink::submit_packet(const RenderPacket& packet) {
       if (packet.state.index < kArrayCount) {
         arrays_[packet.state.index].base_valid = true;
         arrays_[packet.state.index].base = packet.state.value;
+        update_active_array(packet.state.index);
       }
       break;
     case RenderStateKind::CpArrayStride:
       if (packet.state.index < kArrayCount) {
         arrays_[packet.state.index].stride_valid = true;
         arrays_[packet.state.index].stride = packet.state.value;
+        update_active_array(packet.state.index);
       }
       break;
     case RenderStateKind::CullAll:
@@ -100,36 +147,27 @@ bool ConsumingAuroraRenderSink::submit_packet(const RenderPacket& packet) {
   case RenderPacketKind::Resource:
     ++resource_packets_;
     switch (packet.resource.kind) {
-    case RenderResourceKind::IndexedArraySpan:
-      ++indexed_span_count_;
-      if (packet.resource.size == 0u || packet.resource.count == 0u)
+    case RenderResourceKind::IndexedArraySpan: {
+      const RenderIndexedSpan span{
+          .index = packet.resource.index,
+          .size = packet.resource.size,
+          .count = packet.resource.count,
+          .vtx_fmt = packet.resource.vtx_fmt,
+          .vertex_offset = packet.resource.vertex_offset,
+          .index_size = packet.resource.index_size,
+          .element_size = packet.resource.element_size,
+      };
+      if (!add_indexed_span(span))
         return fail("empty indexed-array span packet", packet);
-      // A CP array is only READ when its attr is indexed in the VCD; the
-      // frontend emits exactly one INDEXED_SPAN per read array, immediately
-      // AFTER the draw it belongs to. So a draw's real array inputs are its
-      // spans, not every bound array. Append the read array to the most recent
-      // draw and resolve its exact byte span.
-      if (!draws_.empty() && packet.resource.index < kArrayCount) {
-        ConsumedDraw& draw = draws_.back();
-        const ConsumedArrayBinding& binding = arrays_[packet.resource.index];
-        if (draw.array_input_count < ConsumedDraw::kMaxArrays) {
-          ConsumedArrayInput& input = draw.arrays[draw.array_input_count++];
-          input.attr = packet.resource.index;
-          input.base = binding.base;
-          input.stride = binding.stride;
-          input.indexed = true;
-          input.span_size = packet.resource.size;
-          input.vertex_offset = packet.resource.vertex_offset;
-          input.index_size = packet.resource.index_size;
-          input.element_size = packet.resource.element_size;
-          tally_array_input(resolve_array_input(input));
-        }
-      }
       break;
-    case RenderResourceKind::Texture:
+    }
+    case RenderResourceKind::Texture: {
       ++texture_count_;
       if (packet.resource.size == 0u)
         return fail("empty texture packet", packet);
+      // Games reload the same texture per material: keep the serial when
+      // the bind (and its slot) end up unchanged.
+      const ConsumedTexture previous = bound_texture_;
       bound_texture_ = ConsumedTexture{
           .valid = true,
           .slot = packet.resource.index,
@@ -148,6 +186,7 @@ bool ConsumingAuroraRenderSink::submit_packet(const RenderPacket& packet) {
           bound_texture_.host_data = range.data;
           bound_texture_.host_available = range.available;
         } else {
+          ++texture_serial_;
           return fail("texture guest address did not resolve", packet);
         }
         // CI textures carry a TLUT: resolve the palette bytes too. Best-effort —
@@ -169,11 +208,19 @@ bool ConsumingAuroraRenderSink::submit_packet(const RenderPacket& packet) {
           }
         }
       }
+      if (!same_texture(previous, bound_texture_))
+        ++texture_serial_;
       // Record into the per-texmap slot too, so a draw sampling >1 texmap
       // (THP YUV Y/U/V) sees every bound texture, not just the last (63/Mfin).
-      if (bound_texture_.slot < ConsumedDraw::kMaxTexmaps)
-        bound_textures_[bound_texture_.slot] = bound_texture_;
+      if (bound_texture_.slot < ConsumedDraw::kMaxTexmaps) {
+        ConsumedTexture& slot = bound_textures_[bound_texture_.slot];
+        if (!same_texture(slot, bound_texture_)) {
+          slot = bound_texture_;
+          ++texture_serial_;
+        }
+      }
       break;
+    }
     case RenderResourceKind::Tlut:
       ++tlut_count_;
       if (packet.resource.size == 0u)
@@ -191,51 +238,7 @@ bool ConsumingAuroraRenderSink::submit_packet(const RenderPacket& packet) {
   case RenderPacketKind::Draw: {
     if (packet.draw.vertex_count == 0u || packet.draw.vertex_size == 0u)
       return fail("empty draw packet", packet);
-    std::uint32_t active_mask = 0;
-    for (std::uint32_t i = 0; i < kArrayCount; ++i) {
-      if (arrays_[i].base_valid && arrays_[i].stride_valid)
-        active_mask |= (1u << i);
-    }
-    ConsumedDraw draw{
-        .sequence = packet.sequence,
-        .primitive = packet.draw.primitive,
-        .vtx_fmt = packet.draw.vtx_fmt,
-        .vertex_count = packet.draw.vertex_count,
-        .vertex_size = packet.draw.vertex_size,
-        .cull_all = cull_all_,
-        .active_array_mask = active_mask,
-        .texture = bound_texture_,
-    };
-    for (std::uint32_t t = 0; t < ConsumedDraw::kMaxTexmaps; ++t)
-      draw.textures[t] = bound_textures_[t];
-    draw.transform_flags = packet.draw.transform_flags;
-    draw.current_pn_matrix = packet.draw.current_pn_matrix;
-    draw.payload_pn_matrix_mask = packet.draw.payload_pn_matrix_mask;
-    draw.position_matrix_valid_mask = packet.draw.position_matrix_valid_mask;
-    std::memcpy(draw.viewport, packet.draw.viewport, sizeof(draw.viewport));
-    std::memcpy(draw.projection, packet.draw.projection,
-                sizeof(draw.projection));
-    draw.projection_type = packet.draw.projection_type;
-    std::memcpy(draw.position_matrices, packet.draw.position_matrices,
-                sizeof(draw.position_matrices));
-    std::memcpy(draw.normal_matrices, packet.draw.normal_matrices,
-                sizeof(draw.normal_matrices));
-    std::memcpy(draw.normal_matrix_word_mask,
-                packet.draw.normal_matrix_word_mask,
-                sizeof(draw.normal_matrix_word_mask));
-    std::memcpy(draw.light_words, packet.draw.light_words,
-                sizeof(draw.light_words));
-    std::memcpy(draw.light_word_mask, packet.draw.light_word_mask,
-                sizeof(draw.light_word_mask));
-    std::memcpy(draw.chan_regs, packet.draw.chan_regs,
-                sizeof(draw.chan_regs));
-    draw.chan_reg_mask = packet.draw.chan_reg_mask;
-    std::memcpy(draw.tex_matrices, packet.draw.tex_matrices,
-                sizeof(draw.tex_matrices));
-    std::memcpy(draw.tex_matrix_word_mask, packet.draw.tex_matrix_word_mask,
-                sizeof(draw.tex_matrix_word_mask));
-    std::memcpy(draw.xf_regs, packet.draw.xf_regs, sizeof(draw.xf_regs));
-    draw.xf_reg_mask = packet.draw.xf_reg_mask;
+    const std::uint32_t active_mask = active_array_mask_;
     // The previous draw's trailing INDEXED_SPAN packets are now all in, so it is
     // span-complete: assemble it before it is dropped (streaming clears draws_).
     if (!draws_.empty())
@@ -243,23 +246,97 @@ bool ConsumingAuroraRenderSink::submit_packet(const RenderPacket& packet) {
     // Array inputs are appended by the draw's trailing INDEXED_SPAN packets
     // (only indexed attrs read CP arrays). In streaming mode keep only the
     // latest draw so the vector stays bounded; back() is still the target of
-    // those spans.
-    if (streaming_)
-      draws_.clear();
-    draws_.push_back(draw);
-    back_assembled_ = false; // the just-pushed draw is not yet assembled
+    // those spans. The retained draw is overwritten in place (every field
+    // below, arrays[] past array_input_count are never read), which keeps its
+    // payload buffer instead of copying a ~4 KiB draw and reallocating.
+    // A retained draw that already holds this draw's transform snapshot or
+    // texture binds keeps them: both are ~2.4 KiB / ~0.6 KiB copies that most
+    // consecutive draws (the strips of one mesh) would repeat unchanged.
+    const bool retained = streaming_ && !draws_.empty();
+    if (!retained)
+      draws_.emplace_back();
+    ConsumedDraw& draw = draws_.back();
+    const bool same_transform = retained && packet.draw.transform_serial != 0u &&
+                                draw.transform_serial == packet.draw.transform_serial;
+    const bool same_textures = retained && draw.texture_serial == texture_serial_;
+    draw.sequence = packet.sequence;
+    draw.primitive = packet.draw.primitive;
+    draw.vtx_fmt = packet.draw.vtx_fmt;
+    draw.vertex_count = packet.draw.vertex_count;
+    draw.vertex_size = packet.draw.vertex_size;
+    draw.cull_all = cull_all_;
+    draw.active_array_mask = active_mask;
+    draw.array_input_count = 0;
+    if (!same_textures) {
+      draw.texture = bound_texture_;
+      for (std::uint32_t t = 0; t < ConsumedDraw::kMaxTexmaps; ++t)
+        draw.textures[t] = bound_textures_[t];
+      draw.texture_serial = texture_serial_;
+    }
+    draw.transform_flags = packet.draw.transform_flags;
+    draw.current_pn_matrix = packet.draw.current_pn_matrix;
+    draw.payload_pn_matrix_mask = packet.draw.payload_pn_matrix_mask;
+    draw.transform_serial = packet.draw.transform_serial;
+    if (!same_transform) {
+      draw.position_matrix_valid_mask = packet.draw.position_matrix_valid_mask;
+      std::memcpy(draw.viewport, packet.draw.viewport, sizeof(draw.viewport));
+      std::memcpy(draw.projection, packet.draw.projection,
+                  sizeof(draw.projection));
+      draw.projection_type = packet.draw.projection_type;
+      std::memcpy(draw.position_matrices, packet.draw.position_matrices,
+                  sizeof(draw.position_matrices));
+      std::memcpy(draw.normal_matrices, packet.draw.normal_matrices,
+                  sizeof(draw.normal_matrices));
+      std::memcpy(draw.normal_matrix_word_mask,
+                  packet.draw.normal_matrix_word_mask,
+                  sizeof(draw.normal_matrix_word_mask));
+      std::memcpy(draw.light_words, packet.draw.light_words,
+                  sizeof(draw.light_words));
+      std::memcpy(draw.light_word_mask, packet.draw.light_word_mask,
+                  sizeof(draw.light_word_mask));
+      std::memcpy(draw.chan_regs, packet.draw.chan_regs,
+                  sizeof(draw.chan_regs));
+      draw.chan_reg_mask = packet.draw.chan_reg_mask;
+      std::memcpy(draw.tex_matrices, packet.draw.tex_matrices,
+                  sizeof(draw.tex_matrices));
+      std::memcpy(draw.tex_matrix_word_mask, packet.draw.tex_matrix_word_mask,
+                  sizeof(draw.tex_matrix_word_mask));
+      std::memcpy(draw.xf_regs, packet.draw.xf_regs, sizeof(draw.xf_regs));
+      draw.xf_reg_mask = packet.draw.xf_reg_mask;
+    }
+    back_assembled_ = false; // the just-written draw is not yet assembled
     // Retain the draw's raw per-vertex bytes (valid only during this call) so an
-    // issuing sink can assemble vertices after submit. Append after push_back so
-    // the copy lands on the just-added draw.
+    // issuing sink can assemble vertices after submit.
     if (packet.draw.vertex_payload != nullptr &&
         packet.draw.vertex_payload_size != 0u) {
-      draws_.back().vertex_payload.assign(
-          packet.draw.vertex_payload,
-          packet.draw.vertex_payload + packet.draw.vertex_payload_size);
+      if (borrow_payload_) {
+        draw.borrowed_payload = packet.draw.vertex_payload;
+        draw.borrowed_payload_size = packet.draw.vertex_payload_size;
+      } else {
+        draw.borrowed_payload = nullptr;
+        draw.vertex_payload.assign(
+            packet.draw.vertex_payload,
+            packet.draw.vertex_payload + packet.draw.vertex_payload_size);
+      }
       payload_bytes_ += packet.draw.vertex_payload_size;
+    } else {
+      draw.borrowed_payload = nullptr;
+      draw.vertex_payload.clear();
     }
     ++total_draws_;
     total_vertices_ += packet.draw.vertex_count;
+    // The spans the frontend put in the packet, as the resource packets that
+    // would have followed it.
+    const std::uint32_t inline_spans =
+        packet.draw.inline_span_count < RenderDrawPacket::kMaxInlineSpans
+            ? packet.draw.inline_span_count
+            : RenderDrawPacket::kMaxInlineSpans;
+    for (std::uint32_t k = 0; k < inline_spans; ++k) {
+      ++packets_;
+      ++resource_packets_;
+      if (!add_indexed_span(packet.draw.inline_spans[k]))
+        return fail("empty indexed-array span packet", packet);
+    }
     return true;
   }
   case RenderPacketKind::TraceEvent:
@@ -276,6 +353,15 @@ bool ConsumingAuroraRenderSink::resolve_array_input(
   if (resolver_ == nullptr || input.span_size == 0u)
     return false;
 
+  ArrayResolveMemo* memo =
+      input.attr < kArrayCount ? &array_resolve_[input.attr] : nullptr;
+  if (memo != nullptr && memo->resolver == resolver_ && memo->base == input.base &&
+      input.span_size <= memo->available) {
+    input.resolved = true;
+    input.host_data = memo->data;
+    input.host_available = memo->available;
+    return true;
+  }
   DolGuestResolvedRange range{};
   if (dol_guest_address_resolver_resolve(
           resolver_, input.base, input.span_size, DOL_GUEST_ADDRESS_AUTO,
@@ -283,6 +369,8 @@ bool ConsumingAuroraRenderSink::resolve_array_input(
     input.resolved = true;
     input.host_data = range.data;
     input.host_available = range.available;
+    if (memo != nullptr)
+      *memo = {resolver_, input.base, range.data, range.available};
   }
   return input.resolved;
 }
@@ -290,6 +378,13 @@ bool ConsumingAuroraRenderSink::resolve_array_input(
 void ConsumingAuroraRenderSink::accumulate_assembly(const ConsumedDraw& draw) {
   if (back_assembled_)
     return;
+  if (!assembly_stats_) {
+    ++assembled_draws_;
+    if (draw_observer_ != nullptr)
+      draw_observer_(draw, total_draws_, draw_observer_user_);
+    back_assembled_ = true;
+    return;
+  }
   // Count-only (nullptr): the live path does not retain per-vertex elements.
   const AssembledDrawStats stats = assemble_consumed_draw(draw, nullptr);
   ++assembled_draws_;
@@ -360,13 +455,13 @@ AssembledDrawStats assemble_consumed_draw(const ConsumedDraw& draw,
     return stats;
   }
   // The retained payload must hold vertex_count whole strides.
-  if (draw.vertex_payload.size() <
+  if (draw.payload().size() <
       static_cast<std::size_t>(draw.vertex_count) * draw.vertex_size) {
     stats.ok = false;
     stats.failure_reason = "payload smaller than vertex_count*vertex_size";
     return stats;
   }
-  const std::uint8_t* payload = draw.vertex_payload.data();
+  const std::uint8_t* payload = draw.payload().data();
 
   for (std::uint32_t a = 0; a < draw.array_input_count; ++a) {
     const ConsumedArrayInput& in = draw.arrays[a];
@@ -390,7 +485,7 @@ AssembledDrawStats assemble_consumed_draw(const ConsumedDraw& draw,
     for (std::uint32_t v = 0; v < draw.vertex_count; ++v) {
       const std::size_t idx_pos =
           static_cast<std::size_t>(v) * draw.vertex_size + in.vertex_offset;
-      if (idx_pos + in.index_size > draw.vertex_payload.size()) {
+      if (idx_pos + in.index_size > draw.payload().size()) {
         ++stats.failed_reads;
         stats.ok = false;
         stats.failure_attr = in.attr;

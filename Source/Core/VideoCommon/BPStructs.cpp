@@ -839,6 +839,51 @@ void LoadBPRegPreprocess(u8 reg, u32 value, int cycles_into_future)
   }
 }
 
+void LoadBPRegScanOnly(u8 reg, u32 value, int cycles_into_future)
+{
+  // Same masking as LoadBPReg, so bpmem stays what the full path would hold
+  // (EFB peek formats read bpmem.zcontrol).
+  const u32 oldval = ((u32*)&bpmem)[reg];
+  const u32 newval = (oldval & ~bpmem.bpMask) | (value & bpmem.bpMask);
+  if (reg != BPMEM_BP_MASK)
+    bpmem.bpMask = 0xFFFFFF;
+  ((u32*)&bpmem)[reg] = newval;
+
+  auto& system = Core::System::GetInstance();
+  // With the deterministic GPU thread the preprocess pass raises PE events.
+  const bool pe_here = !system.GetFifo().UseDeterministicGPUThread();
+  switch (reg)
+  {
+  case BPMEM_SETDRAWDONE:
+    if ((newval & 0xFF) == 0x02 && pe_here)
+      system.GetPixelEngine().SetFinish(cycles_into_future);
+    break;
+  case BPMEM_PE_TOKEN_ID:
+    if (pe_here)
+      system.GetPixelEngine().SetToken(static_cast<u16>(newval & 0xFFFF), false,
+                                       cycles_into_future);
+    break;
+  case BPMEM_PE_TOKEN_INT_ID:
+    if (pe_here)
+      system.GetPixelEngine().SetToken(static_cast<u16>(newval & 0xFFFF), true,
+                                       cycles_into_future);
+    break;
+  case BPMEM_TRIGGER_EFB_COPY:
+    // Display copies still end Dolphin's frame (frame counter, FIFO recorder
+    // frame boundaries); nothing is copied.
+    if (bpmem.triggerEFBCopy.copy_to_xfb && bpmem.copyDestStride != 0 &&
+        u32(bpmem.copyTexSrcXY.x) < EFB_WIDTH && u32(bpmem.copyTexSrcXY.y) < EFB_HEIGHT)
+    {
+      if (g_presenter)
+        g_presenter->NoteScanXFBCopy(bpmem.copyTexDest << 5);
+      system.GetVideoEvents().after_frame_event.Trigger(system);
+    }
+    break;
+  default:
+    break;
+  }
+}
+
 std::pair<std::string, std::string> GetBPRegInfo(u8 cmd, u32 cmddata)
 {
 // Macro to set the register name and make sure it was written correctly via compile time assertion

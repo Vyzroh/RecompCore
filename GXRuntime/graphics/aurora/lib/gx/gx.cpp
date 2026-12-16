@@ -935,6 +935,14 @@ void shutdown() noexcept {
   g_gxState.loadedTextureTlutTmemOffsets.fill(0);
   g_gxState.loadedTextureTlutFormats.fill(GX_TL_IA8);
   clear_copy_texture_cache();
+  // Device children made in initialize(): released here, not by static
+  // destructors (a host loading Aurora from a DLL runs those at process
+  // detach, after Dawn's shader compiler DLL is gone).
+  g_emptyTextureBindGroup = {};
+  sPipelineLayout = {};
+  sEmptyTextureView = {};
+  sEmptyTexture = {};
+  sEmptySampler = {};
 }
 } // namespace aurora::gx
 

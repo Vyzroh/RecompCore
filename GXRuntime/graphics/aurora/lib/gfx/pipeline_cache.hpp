@@ -29,5 +29,7 @@ template <typename Config>
 PipelineRef find_pipeline(ShaderType type, const Config& config, NewPipelineCallback&& cb);
 
 bool get_pipeline(PipelineRef ref, wgpu::RenderPipeline& pipeline);
+// The pipeline is built and in the cache (no wait, no creation).
+bool pipeline_ready(PipelineRef ref);
 
 } // namespace aurora::gfx

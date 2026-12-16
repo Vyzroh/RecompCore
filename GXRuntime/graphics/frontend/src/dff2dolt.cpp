@@ -343,6 +343,41 @@ void write_gx_run(trace::TraceWriter& writer, const std::uint8_t* bytes,
     emit(1u);
 }
 
+// Dolphin records a texture's bytes when its texture cache loads it
+// (TextureCacheBase::Load -> FifoRecorder::UseMemory, MemoryUpdate::TextureMap),
+// i.e. when the vertex manager flushes a batch, so the update's fifoPosition
+// lies after the draws that sample it, sometimes thousands of commands later.
+// Dolphin's own player gets away with it because it writes memory ahead of the
+// GPU thread; a replay that applies updates in stream order samples stale or
+// zero texels. Move each texture update back to the frame start, or to just
+// after the latest earlier update of this frame whose range overlaps it (so a
+// texture whose bytes change within the frame keeps its earlier contents up to
+// that point). Vertex, XF and TMEM updates are recorded at decode time and stay
+// put. Ties keep the recorded order.
+std::vector<DffMemoryUpdate> hoist_texture_updates(const DffFrame& frame) {
+  constexpr std::uint8_t kTextureMap = 0x01u;
+  std::vector<DffMemoryUpdate> out = frame.memory_updates;
+  for (std::size_t j = 0; j < out.size(); ++j) {
+    if ((frame.memory_updates[j].type & kTextureMap) == 0u)
+      continue;
+    const DffMemoryUpdate& u = frame.memory_updates[j];
+    std::uint32_t at = 0;
+    for (std::size_t i = 0; i < j; ++i) {
+      const DffMemoryUpdate& p = frame.memory_updates[i];
+      const bool overlap = p.address < u.address + u.data_size &&
+                           u.address < p.address + p.data_size;
+      if (overlap)
+        at = std::max(at, p.fifo_position);
+    }
+    out[j].fifo_position = std::min(at, u.fifo_position);
+  }
+  std::stable_sort(out.begin(), out.end(),
+                   [](const DffMemoryUpdate& a, const DffMemoryUpdate& b) {
+                     return a.fifo_position < b.fifo_position;
+                   });
+  return out;
+}
+
 } // namespace
 
 bool convert(const std::uint8_t* dff_bytes, std::size_t dff_size,
@@ -379,7 +414,7 @@ bool convert(const std::uint8_t* dff_bytes, std::size_t dff_size,
     writer.frame_begin(options.frame_base + f);
     const std::uint8_t* fifo = dff.file_bytes() + frame.fifo_data_offset;
     std::uint32_t pos = 0;
-    for (const DffMemoryUpdate& update : frame.memory_updates) {
+    for (const DffMemoryUpdate& update : hoist_texture_updates(frame)) {
       const std::uint32_t split =
           std::min(update.fifo_position, frame.fifo_data_size);
       if (split > pos) {

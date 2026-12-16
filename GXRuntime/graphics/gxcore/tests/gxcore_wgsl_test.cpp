@@ -466,6 +466,7 @@ struct PixelShaderConstants {
     fogi: vec4i,
     fogf: vec4f,
     fogrange: array<vec4f, 3>,
+    tex_lod_bias: vec4i,
 };
 @group(2) @binding(0) var<uniform> psc: PixelShaderConstants;
 @group(3) @binding(0) var tex0: texture_2d<f32>;
@@ -529,7 +530,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4f {
     let col1i = vec4i(round(in.color1 * 255.0));
     // TEV stage 0
     rastemp = col0i.rgba;
-    { let uv = in.uv0.xy; rawtextemp = vec4i(round(textureSample(tex0, samp0, uv) * 255.0)); }
+    { let uv = in.uv0.xy; rawtextemp = vec4i(round(textureSampleBias(tex0, samp0, uv, f32(extractBits(psc.tex_lod_bias[0u], 0u, 16u)) / 256.0) * 255.0)); }
     textemp = rawtextemp.rgba;
     tevin_a = vec4i(vec3i(0,0,0), 0) & vec4i(255,255,255,255);
     tevin_b = vec4i(textemp.rgb, textemp.a) & vec4i(255,255,255,255);
@@ -537,7 +538,9 @@ fn fs_main(in: VertexOut) -> @location(0) vec4f {
     tevin_d = vec4i(vec3i(0,0,0), 0);
     prev = vec4i(clamp(((tevin_d.rgb) + ((((tevin_a.rgb << vec3u(8u)) + (tevin_b.rgb - tevin_a.rgb) * (tevin_c.rgb + (tevin_c.rgb >> vec3u(7u)))) + 128) >> vec3u(8u))), vec3i(0,0,0), vec3i(255,255,255)), prev.a);
     prev = vec4i(prev.rgb, clamp(((tevin_d.a) + ((((tevin_a.a << 8u) + (tevin_b.a - tevin_a.a) * (tevin_c.a + (tevin_c.a >> 7u))) + 128) >> 8u)), 0, 255));
+    prev = prev & vec4i(255, 255, 255, 255);
     if (!( (true) && (true) )) { discard; }
+    if (prev.a == 1) { prev.a = 0; }
     return vec4f(prev) / 255.0;
 }
 )";
@@ -696,7 +699,7 @@ void test_tev_konst_and_alpha() {
         std::string::npos);
   CHECK(wgsl.find("if (!( (prev.a > psc.alpha_ref.x) && (true) )) { discard; }") !=
         std::string::npos);
-  CHECK(wgsl.find("textureSample(tex0, samp0, uv)") != std::string::npos);
+  CHECK(wgsl.find("textureSampleBias(tex0, samp0, uv,") != std::string::npos);
 }
 
 // Golden WGSL for the lit key below: color channel 0 lit by one directional

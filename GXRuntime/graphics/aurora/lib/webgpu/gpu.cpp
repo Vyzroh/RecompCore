@@ -64,6 +64,7 @@ bool g_hasCoreFeatures = false;
 bool g_bcTexturesSupported = false;
 bool g_astcTexturesSupported = false;
 bool g_textureComponentSwizzleSupported = false;
+bool g_dualSourceBlendingSupported = false;
 static std::atomic_bool g_initialized = false;
 
 namespace {
@@ -91,14 +92,23 @@ struct ResampleUniformBlock {
   uint32_t samplerMode = 0;
   float frameWidth = 0.f;
   float frameHeight = 0.f;
+  float pad = 0.f;
+  std::array<float, 4> crop{0.f, 0.f, 1.f, 1.f};
 };
+
+static PresentCrop g_presentCrop{0.f, 0.f, 1.f, 1.f};
 
 constexpr std::string_view resampleShaderSource = R"(
 struct Uniforms {
     sampler_mode: u32,
     frame_width: f32,
     frame_height: f32,
+    crop: vec4<f32>, // shown part of the source: (u0, v0, u1, v1)
 };
+
+fn crop_uv(uv: vec2<f32>) -> vec2<f32> {
+    return uniforms.crop.xy + uv * (uniforms.crop.zw - uniforms.crop.xy);
+}
 
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -141,10 +151,10 @@ fn sample_area(frag_position: vec4<f32>) -> vec4<f32> {
     let source_size = vec2<f32>(textureDimensions(t));
     let target_size = max(vec2<f32>(uniforms.frame_width, uniforms.frame_height), vec2<f32>(1.0, 1.0));
 
-    let source_min = clamp((frag_position.xy - vec2<f32>(0.5, 0.5)) / target_size,
-                           vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0)) * source_size;
-    let source_max = clamp((frag_position.xy + vec2<f32>(0.5, 0.5)) / target_size,
-                           vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0)) * source_size;
+    let source_min = crop_uv(clamp((frag_position.xy - vec2<f32>(0.5, 0.5)) / target_size,
+                                   vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0))) * source_size;
+    let source_max = crop_uv(clamp((frag_position.xy + vec2<f32>(0.5, 0.5)) / target_size,
+                                   vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0))) * source_size;
 
     let first_pixel = vec2<i32>(floor(source_min));
     let last_pixel = vec2<i32>(ceil(source_max));
@@ -179,7 +189,7 @@ fn sample_area(frag_position: vec4<f32>) -> vec4<f32> {
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    var color = textureSample(t, s, in.uv);
+    var color = textureSample(t, s, crop_uv(in.uv));
     if (uniforms.sampler_mode == 1u) {
         color = sample_area(in.position);
     }
@@ -635,7 +645,12 @@ wgpu::BindGroup create_copy_bind_group(const TextureWithSampler& source) {
   return g_device.CreateBindGroup(&bindGroupDescriptor);
 }
 
-const TextureWithSampler& resample_present_source(const wgpu::CommandEncoder& encoder, const Viewport& viewport) {
+void set_present_crop(const PresentCrop& crop) noexcept { g_presentCrop = crop; }
+
+PresentCrop present_crop() noexcept { return g_presentCrop; }
+
+const TextureWithSampler& resample_present_source(const wgpu::CommandEncoder& encoder, const Viewport& viewport,
+                                                  const PresentCrop& crop) {
   const auto& source = present_source();
   const uint32_t width = viewport_extent(viewport.width);
   const uint32_t height = viewport_extent(viewport.height);
@@ -648,6 +663,7 @@ const TextureWithSampler& resample_present_source(const wgpu::CommandEncoder& en
       .samplerMode = sampler_mode(g_Resampler),
       .frameWidth = static_cast<float>(width),
       .frameHeight = static_cast<float>(height),
+      .crop = crop,
   };
   ASSERT(gfx::render_worker::is_worker_thread(), "Present resample queue write must run on the render worker");
   g_queue.WriteBuffer(g_ResampleUniformBuffer, 0, &uniform, sizeof(uniform));
@@ -893,13 +909,15 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
     g_bcTexturesSupported = false;
     g_astcTexturesSupported = false;
     g_textureComponentSwizzleSupported = false;
+    g_dualSourceBlendingSupported = false;
     wgpu::SupportedFeatures supportedFeatures;
     g_adapter.GetFeatures(&supportedFeatures);
     for (size_t i = 0; i < supportedFeatures.featureCount; ++i) {
       const auto feature = supportedFeatures.features[i];
       if (feature == wgpu::FeatureName::CoreFeaturesAndLimits || feature == wgpu::FeatureName::TextureCompressionBC ||
           feature == wgpu::FeatureName::TextureCompressionASTC ||
-          feature == wgpu::FeatureName::TextureComponentSwizzle) {
+          feature == wgpu::FeatureName::TextureComponentSwizzle ||
+          feature == wgpu::FeatureName::DualSourceBlending) {
         if (feature == wgpu::FeatureName::CoreFeaturesAndLimits) {
           g_hasCoreFeatures = true;
         } else if (feature == wgpu::FeatureName::TextureCompressionBC) {
@@ -908,6 +926,9 @@ bool initialize(AuroraBackend auroraBackend, bool allowCpu) {
           g_astcTexturesSupported = true;
         } else if (feature == wgpu::FeatureName::TextureComponentSwizzle) {
           g_textureComponentSwizzleSupported = true;
+        } else if (feature == wgpu::FeatureName::DualSourceBlending) {
+          // gxcore destination alpha with a source-alpha color blend.
+          g_dualSourceBlendingSupported = true;
         }
         requiredFeatures.push_back(feature);
       }

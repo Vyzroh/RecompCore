@@ -118,13 +118,34 @@ if(GXRUNTIME_ENABLE_AURORA)
         # lib/ for the gxcore_draw submission seam.
         target_sources(dolgx_replay PRIVATE
             graphics/frontend/tools/dolgx_replay_pixels.cpp
-            graphics/frontend/tools/dolgx_replay_core.cpp)
+            graphics/frontend/tools/dolgx_replay_core.cpp
+            graphics/frontend/tools/gxcore_frame.cpp)
         target_compile_definitions(dolgx_replay
             PRIVATE DOLGX_REPLAY_HAS_PIXELS=1 DOLGX_REPLAY_HAS_CORE=1)
         target_include_directories(dolgx_replay
             PRIVATE "${GXRUNTIME_AURORA_DIR}/lib")
         target_link_libraries(dolgx_replay
             PRIVATE GXRuntime::aurora GXRuntime::gxcore)
+
+        # gxlive: the --core pipeline as a shared library a game host feeds
+        # with the live GX FIFO and guest RAM (gxlive.h), plus gxlive_replay,
+        # a host that drives it from a .dolt through the DLL API only. Built
+        # next to dolgx_replay so the Aurora/Dawn DLLs are beside them.
+        add_library(gxlive SHARED
+            graphics/frontend/tools/gxlive.cpp
+            graphics/frontend/tools/gxcore_frame.cpp)
+        target_include_directories(gxlive
+            PRIVATE "${GXRUNTIME_AURORA_DIR}/lib")
+        target_link_libraries(gxlive
+            PRIVATE GXRuntime::aurora GXRuntime::gxcore)
+        add_executable(gxlive_replay
+            graphics/frontend/tools/gxlive_replay.cpp)
+        target_link_libraries(gxlive_replay
+            PRIVATE gxlive GXRuntime::trace_io)
+        set_target_properties(gxlive gxlive_replay PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/graphics/frontend"
+            LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/graphics/frontend"
+            ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/graphics/frontend")
     else()
         target_compile_definitions(gxruntime_aurora
             PRIVATE GXRUNTIME_HAS_AURORA_RECOMP=0)

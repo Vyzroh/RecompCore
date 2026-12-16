@@ -1,5 +1,8 @@
 #include "command_processor.hpp"
 
+#include <cstdio>
+#include <cstdlib>
+
 #include "../gfx/common.hpp"
 #include "../gfx/depth_peek.hpp"
 #include "dolphin/gx/GXAurora.h"
@@ -957,6 +960,14 @@ static void handle_bp(u32 value, bool bigEndian) {
   // Texture copy
   case 0x52: {
     const bool clear = bp_get(value, 1, 11) != 0;
+    static const bool s_copyTrace = std::getenv("AURORA_COPY_TRACE") != nullptr;
+    if (s_copyTrace) {
+      std::fprintf(stderr, "[copy] disp=%u clear=%u src=%d,%d %dx%d dst=%08x fmt=%u clr=%.3f,%.3f,%.3f,%.3f draws=%u\n",
+                   bp_get(value, 1, 14), clear ? 1u : 0u, g_gxState.texCopySrc.x, g_gxState.texCopySrc.y,
+                   g_gxState.texCopySrc.width, g_gxState.texCopySrc.height, g_gxState.bpRegCache[0x4B] << 5,
+                   bp_get(value, 4, 4) | (bp_get(value, 1, 3) << 3), g_gxState.clearColor.x(), g_gxState.clearColor.y(),
+                   g_gxState.clearColor.z(), g_gxState.clearColor.w(), gfx::g_drawCallCount);
+    }
     if (bp_get(value, 1, 14) != 0) {
       Log.warn("STUB: display copy is not implemented");
     } else {

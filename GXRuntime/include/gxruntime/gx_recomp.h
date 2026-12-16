@@ -57,6 +57,7 @@ extern "C" {
 #define DOL_GX_BP_REG_EFB_ADDR 0x4Bu
 #define DOL_GX_BP_REG_TRIGGER_EFB_COPY 0x52u
 #define DOL_GX_BP_REG_LOAD_TLUT0 0x64u
+#define DOL_GX_BP_REG_TEX_INVALIDATE 0x66u
 #define DOL_GX_BP_REG_LOAD_TLUT1 0x65u
 #define DOL_GX_BP_REG_TX_SETIMAGE0 0x88u
 #define DOL_GX_BP_REG_TX_SETIMAGE3 0x94u
@@ -206,6 +207,9 @@ typedef struct DolGxRecompState {
     DolGxRecompCopyState copy;
     u32 bp_regs[256];
     bool bp_valid[256];
+    /* BP mask (reg 0xFE): the next BP write changes only these bits. Stored
+     * inverted so a zeroed state means "all 24 bits" (Dolphin bpMask=0xFFFFFF). */
+    u32 bp_mask_inv;
     bool cull_all;
     u32 matrix_index_a;
     u32 current_pn_matrix;
@@ -261,6 +265,13 @@ typedef struct DolGxRecompState {
     // existing consumers; this window feeds gxcore's texgen decode.
     u32 xf_regs[DOL_GX_RECOMP_XF_REG_COUNT];
     u64 xf_reg_mask;
+    /* Bumped by every XF load that touches any captured transform input
+     * (matrices, viewport/projection, lights, channels, register window).
+     * Equal values mean the captured transform state is unchanged, so a draw
+     * snapshot taken at the first value is valid for the second. */
+    u32 transform_generation;
+    /* Number of BP 0x66 writes (GXInvalidateTexAll / GXInvalidateTexRegion). */
+    u32 texture_invalidate_count;
     DolGxRecompTraceEvent trace[DOL_GX_RECOMP_MAX_TRACE_EVENTS];
     u32 trace_count;
 } DolGxRecompState;

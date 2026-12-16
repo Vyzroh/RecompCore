@@ -4,11 +4,15 @@
 #include "VideoCommon/EFBInterface.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <memory>
+#include <set>
 
 #include "Common/MsgHandler.h"
 
 #include "Core/Config/ConfigManager.h"
+#include "Core/CoreTiming.h"
 #include "Core/System.h"
 
 #include "VideoCommon/AsyncRequests.h"
@@ -20,6 +24,88 @@
 #include "VideoCommon/VideoConfig.h"
 
 std::unique_ptr<EFBInterfaceBase> g_efb_interface;
+
+// SMG2: SMG2_EFB_PEEK_STATS=1 prints a peek summary every ~2 s of guest time,
+// SMG2_EFB_PEEK_LOG=<file> logs every peek as "field kind x y value". Both
+// are off by default.
+namespace
+{
+struct PeekStats
+{
+  bool stats = std::getenv("SMG2_EFB_PEEK_STATS") != nullptr;
+  std::FILE* log = nullptr;
+  unsigned long long log_lines = 0;
+  u64 window_start = 0;
+  u64 window_color = 0, window_depth = 0, total_color = 0, total_depth = 0;
+  u16 min_x = 0xFFFF, max_x = 0, min_y = 0xFFFF, max_y = 0;
+  std::set<u32> distinct;
+  std::set<u64> fields_with_peeks;
+  u64 first_field = 0;
+
+  PeekStats()
+  {
+    if (const char* path = std::getenv("SMG2_EFB_PEEK_LOG"); path != nullptr && path[0] != '\0')
+      log = std::fopen(path, "w");
+  }
+  ~PeekStats()
+  {
+    if (log)
+      std::fclose(log);
+  }
+
+  void Note(bool depth, u16 x, u16 y, u32 value)
+  {
+    if (!stats && !log)
+      return;
+    const u64 ticks = Core::System::GetInstance().GetCoreTiming().GetTicks();
+    const u64 field = ticks / 8100000u; // ~486 MHz / 60 Hz
+    if (log && log_lines < 400000)
+    {
+      std::fprintf(log, "%llu %c %u %u %08x\n", static_cast<unsigned long long>(field),
+                   depth ? 'Z' : 'C', x, y, value);
+      ++log_lines;
+    }
+    if (!stats)
+      return;
+    if (window_start == 0)
+      window_start = ticks;
+    (depth ? window_depth : window_color)++;
+    (depth ? total_depth : total_color)++;
+    min_x = std::min(min_x, x);
+    max_x = std::max(max_x, x);
+    min_y = std::min(min_y, y);
+    max_y = std::max(max_y, y);
+    distinct.insert((u32(y) << 16) | x);
+    fields_with_peeks.insert(field);
+    if (ticks - window_start >= 972000000ull) // ~2 s
+    {
+      const double fields = double(ticks - window_start) / 8100000.0;
+      std::fprintf(stderr,
+                   "[efbpeek] %.0f fields: color=%llu depth=%llu (%.2f/field) fields-with-peeks=%zu "
+                   "x=[%u,%u] y=[%u,%u] distinct-xy=%zu total color=%llu depth=%llu\n",
+                   fields, static_cast<unsigned long long>(window_color),
+                   static_cast<unsigned long long>(window_depth),
+                   double(window_color + window_depth) / fields, fields_with_peeks.size(), min_x,
+                   max_x, min_y, max_y, distinct.size(),
+                   static_cast<unsigned long long>(total_color),
+                   static_cast<unsigned long long>(total_depth));
+      std::fflush(stderr);
+      window_start = ticks;
+      window_color = window_depth = 0;
+      min_x = min_y = 0xFFFF;
+      max_x = max_y = 0;
+      distinct.clear();
+      fields_with_peeks.clear();
+    }
+  }
+};
+
+PeekStats& GetPeekStats()
+{
+  static PeekStats stats;
+  return stats;
+}
+}  // namespace
 
 EFBInterfaceBase::~EFBInterfaceBase() = default;
 
@@ -65,6 +151,7 @@ u32 EFBInterfaceBase::PeekColor(u16 x, u16 y)
     return 0;
 
   u32 color = PeekColorInternal(x, y);
+  u32 result;
 
   // check what to do with the alpha channel (GX_PokeAlphaRead)
   PixelEngine::AlphaReadMode alpha_read_mode =
@@ -72,11 +159,11 @@ u32 EFBInterfaceBase::PeekColor(u16 x, u16 y)
 
   if (alpha_read_mode == PixelEngine::AlphaReadMode::ReadNone)
   {
-    return color;
+    result = color;
   }
   else if (alpha_read_mode == PixelEngine::AlphaReadMode::ReadFF)
   {
-    return color | 0xFF000000;
+    result = color | 0xFF000000;
   }
   else
   {
@@ -84,8 +171,10 @@ u32 EFBInterfaceBase::PeekColor(u16 x, u16 y)
     {
       PanicAlertFmt("Invalid PE alpha read mode: {}", static_cast<u16>(alpha_read_mode));
     }
-    return color & 0x00FFFFFF;
+    result = color & 0x00FFFFFF;
   }
+  GetPeekStats().Note(false, x, y, result);
+  return result;
 }
 
 u32 HardwareEFBInterface::PeekDepthInternal(u16 x, u16 y)
@@ -124,7 +213,9 @@ u32 EFBInterfaceBase::PeekDepth(u16 x, u16 y)
   if (ShouldSkipAccess(x, y))
     return 0;
 
-  return PeekDepthInternal(x, y);
+  const u32 result = PeekDepthInternal(x, y);
+  GetPeekStats().Note(true, x, y, result);
+  return result;
 }
 
 void HardwareEFBInterface::PokeColor(u16 x, u16 y, u32 poke_data)

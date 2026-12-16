@@ -206,6 +206,44 @@ bool is_ci_format(std::uint32_t format) {
          format == static_cast<std::uint32_t>(TexFormat::C14X2);
 }
 
+std::uint32_t texture_level_size(std::uint32_t format, std::uint32_t width,
+                                 std::uint32_t height) {
+  if (width == 0u || height == 0u)
+    return 0u;
+  std::uint32_t bw = 0u, bh = 0u, bbytes = 32u;
+  switch (static_cast<TexFormat>(format)) {
+  case TexFormat::I4:
+  case TexFormat::C4:
+  case TexFormat::CMPR:
+    bw = 8u;
+    bh = 8u;
+    break;
+  case TexFormat::I8:
+  case TexFormat::IA4:
+  case TexFormat::C8:
+    bw = 8u;
+    bh = 4u;
+    break;
+  case TexFormat::IA8:
+  case TexFormat::RGB565:
+  case TexFormat::RGB5A3:
+  case TexFormat::C14X2:
+    bw = 4u;
+    bh = 4u;
+    break;
+  case TexFormat::RGBA8:
+    bw = 4u;
+    bh = 4u;
+    bbytes = 64u;
+    break;
+  default:
+    return 0u;
+  }
+  const std::uint32_t bx = (width + bw - 1u) / bw;
+  const std::uint32_t by = (height + bh - 1u) / bh;
+  return bx * by * bbytes;
+}
+
 // Decode the raw palette-index buffer for a CI texture (indices, not RGBA).
 static bool decode_ci_indices(std::uint32_t format, std::uint32_t width,
                               std::uint32_t height, const std::uint8_t* data,

@@ -18,7 +18,105 @@
 #include <string>
 #include <vector>
 
+#ifdef _WIN32
+#include <csignal>
+#include <exception>
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <dbghelp.h>
+#pragma comment(lib, "dbghelp.lib")
+#endif
+
 namespace {
+
+#ifdef _WIN32
+// Crash reporter: the replay runs headless with no debugger, so a silent
+// abort/fast-fail (exit 0xC0000409) or access violation would otherwise leave
+// nothing to go on. Prints the reason and a symbolized stack to stderr.
+void print_stack(const char* reason, CONTEXT* context) {
+  std::fprintf(stderr, "dolgx_replay: CRASH: %s\n", reason);
+  HANDLE process = GetCurrentProcess();
+  SymSetOptions(SYMOPT_LOAD_LINES | SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS);
+  SymInitialize(process, nullptr, TRUE);
+  void* frames[64] = {};
+  USHORT count = 0;
+  if (context != nullptr) {
+    STACKFRAME64 frame = {};
+    CONTEXT ctx = *context;
+    frame.AddrPC.Offset = ctx.Rip;
+    frame.AddrPC.Mode = AddrModeFlat;
+    frame.AddrFrame.Offset = ctx.Rbp;
+    frame.AddrFrame.Mode = AddrModeFlat;
+    frame.AddrStack.Offset = ctx.Rsp;
+    frame.AddrStack.Mode = AddrModeFlat;
+    while (count < 64 &&
+           StackWalk64(IMAGE_FILE_MACHINE_AMD64, process, GetCurrentThread(),
+                       &frame, &ctx, nullptr, SymFunctionTableAccess64,
+                       SymGetModuleBase64, nullptr) &&
+           frame.AddrPC.Offset != 0)
+      frames[count++] = reinterpret_cast<void*>(frame.AddrPC.Offset);
+  } else {
+    count = CaptureStackBackTrace(0, 64, frames, nullptr);
+  }
+  alignas(SYMBOL_INFO) char symbuf[sizeof(SYMBOL_INFO) + 512];
+  for (USHORT i = 0; i < count; ++i) {
+    const DWORD64 addr = reinterpret_cast<DWORD64>(frames[i]);
+    auto* sym = reinterpret_cast<SYMBOL_INFO*>(symbuf);
+    std::memset(symbuf, 0, sizeof symbuf);
+    sym->SizeOfStruct = sizeof(SYMBOL_INFO);
+    sym->MaxNameLen = 511;
+    DWORD64 disp = 0;
+    char module[MAX_PATH] = "?";
+    HMODULE hmod = nullptr;
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCSTR>(addr), &hmod))
+      GetModuleFileNameA(hmod, module, sizeof module);
+    const char* base = std::strrchr(module, '\\');
+    base = base != nullptr ? base + 1 : module;
+    IMAGEHLP_LINE64 line = {};
+    line.SizeOfStruct = sizeof line;
+    DWORD line_disp = 0;
+    const bool have_sym = SymFromAddr(process, addr, &disp, sym) != FALSE;
+    const bool have_line =
+        SymGetLineFromAddr64(process, addr, &line_disp, &line) != FALSE;
+    std::fprintf(stderr, "  #%02u %s+0x%llx %s %s:%lu\n", i, base,
+                 static_cast<unsigned long long>(addr -
+                     reinterpret_cast<DWORD64>(hmod)),
+                 have_sym ? sym->Name : "?",
+                 have_line ? line.FileName : "", have_line ? line.LineNumber : 0ul);
+  }
+  std::fflush(stderr);
+}
+
+LONG WINAPI crash_filter(EXCEPTION_POINTERS* info) {
+  char reason[96];
+  std::snprintf(reason, sizeof reason, "exception 0x%08lx at %p",
+                info->ExceptionRecord->ExceptionCode,
+                info->ExceptionRecord->ExceptionAddress);
+  print_stack(reason, info->ContextRecord);
+  return EXCEPTION_CONTINUE_SEARCH;
+}
+
+void install_crash_reporter() {
+  SetUnhandledExceptionFilter(crash_filter);
+  std::signal(SIGABRT, [](int) {
+    print_stack("abort()", nullptr);
+    std::_Exit(3);
+  });
+  std::set_terminate([] {
+    print_stack("std::terminate", nullptr);
+    std::_Exit(3);
+  });
+  _set_invalid_parameter_handler([](const wchar_t*, const wchar_t*,
+                                    const wchar_t*, unsigned, uintptr_t) {
+    print_stack("CRT invalid parameter", nullptr);
+    std::_Exit(3);
+  });
+}
+#else
+void install_crash_reporter() {}
+#endif
 
 int usage(std::FILE* out) {
   std::fprintf(
@@ -215,6 +313,7 @@ void print_histogram(const Histogram& h) {
 } // namespace
 
 int main(int argc, char** argv) {
+  install_crash_reporter();
   const char* trace_path = nullptr;
   const char* golden_path = nullptr;
   const char* write_path = nullptr;

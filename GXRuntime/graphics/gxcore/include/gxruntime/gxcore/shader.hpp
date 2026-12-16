@@ -11,6 +11,7 @@
 // types here — the fork's gxcore_draw module and the headless tests both
 // include this file.
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <type_traits>
@@ -138,8 +139,18 @@ struct TevStageKey {
   std::uint8_t tevorders_texmap = 0;
   std::uint8_t tevorders_colorchan = 0; // RasColorChan
   std::uint8_t tevorders_enable = 0;    // reads texture when set
+  // Indirect op (IND_CMD, BP 0x10+n; BPMemory.h TevStageIndirect). All zero
+  // (tevind.hex == 0) leaves the stage on the plain normalized-UV sample path.
+  std::uint8_t ind_bt = 0;        // indirect stage feeding this TEV stage
+  std::uint8_t ind_fmt = 0;       // IndTexFormat (8/5/4/3 bit offsets)
+  std::uint8_t ind_bias = 0;      // IndTexBias (bit per s/t/u)
+  std::uint8_t ind_bs = 0;        // IndTexBumpAlpha (0 off, 1 s, 2 t, 3 u)
+  std::uint8_t ind_mtx_index = 0; // IndMtxIndex (0 off, 1..3 matrix 0..2)
+  std::uint8_t ind_mtx_id = 0;    // IndMtxId (0 indirect, 1 S, 2 T)
+  std::uint8_t ind_sw = 0;        // IndTexWrap for S of the regular coord
+  std::uint8_t ind_tw = 0;        // IndTexWrap for T
+  std::uint8_t ind_addprev = 0;   // fb_addprev: add the previous stage's coord
   std::uint8_t pad0 = 0;
-  std::uint8_t pad1 = 0;
 };
 static_assert(std::has_unique_object_representations_v<TevStageKey>);
 
@@ -222,16 +233,41 @@ struct ShaderKey {
   std::uint8_t has_vertex_normal = 0;
   std::uint8_t has_vertex_binormal = 0;
   std::uint8_t has_vertex_tangent = 0;
-  // Re-pad the scalar block to a multiple of 4, keeping ShaderKey a
-  // unique-object-representation (memcmp identity) type.
+  // Z texture (BP 0xF5 ZTex2, Dolphin ZTexOp/ZTexFormat): op 0 disabled,
+  // 1 add, 2 replace; type 0 U8, 1 U16, 2 U24. The 24-bit bias (BP 0xF4) rides
+  // in PixelShaderConstants::alpha_ref[2]. Games clear depth with a
+  // full-screen quad that replaces Z from a texture (SMG2 every frame).
+  std::uint8_t ztex_op = 0;
+  std::uint8_t ztex_type = 0;
+  // Destination alpha (BP 0x42 ConstantAlpha, Dolphin WriteColor useDstAlpha):
+  // the fragment writes dst_alpha_value as the EFB alpha instead of the TEV
+  // alpha (the alpha test still uses the TEV alpha). 1 = constant output only;
+  // 2 = also a second dual-source output carrying the TEV alpha for a color
+  // blend that reads source alpha (Dolphin ocol1). See PipelineKey alpha_blend.
+  std::uint8_t dst_alpha = 0;
+  std::uint8_t dst_alpha_value = 0;
   std::uint8_t pad2 = 0;
   std::uint8_t pad3 = 0;
   LightChanKey litchan[4]{}; // color0, color1, alpha0, alpha1
   TexGenKey tex_gens[kMaxTexGens]{};
   TevStageKey tev_stages[kMaxTevStages]{};
+  // Indirect texture stages (genMode numindstages, BP 0x00 bits 16-18, and
+  // RAS1_IREF BP 0x27): per indirect stage the texmap and texcoord it samples.
+  std::uint8_t num_ind_stages = 0;
+  std::uint8_t ind_texmap[4]{};
+  std::uint8_t ind_texcoord[4]{};
+  std::uint8_t pad_ind[3]{};
 };
 static_assert(std::has_unique_object_representations_v<ShaderKey>);
 static_assert(sizeof(ShaderKey) % 4 == 0);
+
+// PipelineKey::alpha_blend: how the alpha channel blends.
+enum class AlphaBlend : std::uint8_t {
+  SameAsColor = 0, // alpha uses the color factors (no destination alpha)
+  Replace = 1,     // One/Zero: the fragment's alpha (dst_alpha_value) is stored
+  Zero = 2,        // Zero/Zero: stores 0 (destination alpha 0 while the color
+                   // blend still needs the TEV alpha in the fragment output)
+};
 
 struct PipelineKey {
   ShaderKey shader{};
@@ -245,7 +281,10 @@ struct PipelineKey {
   std::uint8_t dst_factor = 0;     // DstBlendFactor (cmode0 bits 5-7)
   std::uint8_t color_update = 0;   // cmode0 bit 3
   std::uint8_t alpha_update = 0;   // cmode0 bit 4
-  std::uint8_t pad0 = 0;
+  // Alpha-channel blend factors (AlphaBlend): Dolphin RenderState forces the
+  // alpha factors to One/Zero when destination alpha is active, so the stored
+  // alpha is the constant rather than a blend of the TEV alpha.
+  std::uint8_t alpha_blend = 0;
   std::uint8_t pad1 = 0;
 };
 static_assert(std::has_unique_object_representations_v<PipelineKey>);
@@ -285,9 +324,14 @@ struct VertexShaderConstants {
   float cached_normal[4]{0.f, 0.f, 0.f, 0.f};
   float cached_tangent[4]{0.f, 0.f, 0.f, 0.f};
   float cached_binormal[4]{0.f, 0.f, 0.f, 0.f};
+  // XF normal-matrix memory (0x400-0x45F) as 32 rows of 3 (.w unused), Dolphin
+  // I_NORMALMATRICES: a draw with per-vertex PNMTXIDX transforms its normal by
+  // rows (posidx & 31)..+2, the normal matrix paired with that vertex's
+  // position matrix (VertexShaderGen.cpp).
+  float normalmatrices[32][4]{};
 };
 static_assert(sizeof(VertexShaderConstants) ==
-              (6 + 4 + 24 + 64) * 16 + 8 * (5 * 16) + 4 * 16 + 3 * 16);
+              (6 + 4 + 24 + 64) * 16 + 8 * (5 * 16) + 4 * 16 + 3 * 16 + 32 * 16);
 
 // Pixel-shader uniforms (Dolphin PixelShaderConstants subset): the four TEV
 // color registers (I_COLORS: [0] prev seed, [1..3] c0/c1/c2), the four konst
@@ -302,13 +346,26 @@ static_assert(sizeof(VertexShaderConstants) ==
 struct PixelShaderConstants {
   std::int32_t colors[4][4]{};  // rgba per register
   std::int32_t kcolors[4][4]{}; // rgba per konst register
-  std::int32_t alpha_ref[4]{};  // ref0, ref1, unused, unused
+  std::int32_t alpha_ref[4]{};  // ref0, ref1, z-texture bias, unused
   std::int32_t fogcolor[4]{};   // r,g,b in .xyz (0..255)
   std::int32_t fogi[4]{};       // .y = b_magnitude, .w = b_shift
   float fogf[4]{};              // .x=A .y=C .z=center .w=width
   float fogrange[3][4]{};       // Dolphin I_FOGRANGE K table (indices 0..9)
+  // Per-texmap LOD bias (TX_SETMODE0 bits 9-16 / 32, plus substrate arbitrary-
+  // mipmap IR scale correction), packed as two s8.8 values per i32 (low 16
+  // bits = even unit, high 16 bits = odd unit; single-texmap draws use unit 0).
+  std::int32_t tex_lod_bias[4]{};
+  // Indirect texturing (Dolphin I_TEXDIMS / I_INDTEXSCALE / I_INDTEXMTX). Only
+  // declared by the WGSL of a shader with an indirect stage. texdims[t]: .xy =
+  // texmap t size, .zw = texcoord t scale (SU_SSIZE/SU_TSIZE + 1).
+  // indtexscale: RAS1_SS0/1 shifts (ss0, ts0, ss1, ts1). indtexmtx[2m], [2m+1]:
+  // rows (ma mc me) and (mb md mf) of IND_MTX m, .w = 17 - scale.
+  std::int32_t texdims[8][4]{};
+  std::int32_t indtexscale[2][4]{};
+  std::int32_t indtexmtx[6][4]{};
 };
-static_assert(sizeof(PixelShaderConstants) == (4 + 4 + 1 + 1 + 1 + 1 + 3) * 16);
+static_assert(sizeof(PixelShaderConstants) ==
+              (4 + 4 + 1 + 1 + 1 + 1 + 3 + 1 + 8 + 2 + 6) * 16);
 
 // --- Fixed decoded-vertex layout (slice) ------------------------------------
 //
@@ -347,8 +404,39 @@ inline std::uint32_t texmap_popcount(std::uint32_t v) {
   return n;
 }
 
-// Bit t set => an enabled TEV stage samples texmap t. Non-TEV textured draws use
-// texmap 0. A result with <=1 bit is the single-texmap fast path.
+// TEV stage carries an indirect op (Dolphin: any nonzero tevind field). Such a
+// shader computes texture coordinates on Dolphin's integer path.
+inline bool stage_has_indirect(const TevStageKey& s) {
+  return (s.ind_bt | s.ind_fmt | s.ind_bias | s.ind_bs | s.ind_mtx_index |
+          s.ind_mtx_id | s.ind_sw | s.ind_tw | s.ind_addprev) != 0u;
+}
+
+// Bit i set => indirect stage i is sampled (Dolphin nIndirectStagesUsed: some
+// TEV stage's IND_CMD is active, i.e. bump alpha or a matrix, and names it).
+inline std::uint32_t indirect_stages_used(const ShaderKey& key) {
+  if (key.tev_valid == 0u)
+    return 0u;
+  std::uint32_t mask = 0u;
+  for (std::uint32_t n = 0; n < key.num_tev_stages; ++n) {
+    const TevStageKey& s = key.tev_stages[n];
+    if ((s.ind_bs != 0u || s.ind_mtx_index != 0u) && s.ind_bt < key.num_ind_stages)
+      mask |= 1u << s.ind_bt;
+  }
+  return mask;
+}
+
+inline bool key_uses_indirect(const ShaderKey& key) {
+  if (key.tev_valid == 0u)
+    return false;
+  for (std::uint32_t n = 0; n < key.num_tev_stages; ++n)
+    if (stage_has_indirect(key.tev_stages[n]))
+      return true;
+  return false;
+}
+
+// Bit t set => an enabled TEV stage (or a used indirect stage) samples texmap t.
+// Non-TEV textured draws use texmap 0. A result with <=1 bit is the
+// single-texmap fast path.
 inline std::uint32_t used_texmap_mask(const ShaderKey& key) {
   if (key.textured == 0u)
     return 0u;
@@ -360,6 +448,10 @@ inline std::uint32_t used_texmap_mask(const ShaderKey& key) {
     if (s.tevorders_enable != 0u)
       mask |= (1u << (s.tevorders_texmap & 7u));
   }
+  const std::uint32_t ind_used = indirect_stages_used(key);
+  for (std::uint32_t i = 0; i < 4u; ++i)
+    if (ind_used & (1u << i))
+      mask |= 1u << (key.ind_texmap[i] & 7u);
   return mask != 0u ? mask : 1u;
 }
 
@@ -383,6 +475,11 @@ struct PlanTexture {
   std::uint32_t tlut_entries = 0;
   const void* tlut_data = nullptr;
   std::uint32_t tlut_available = 0;
+  // BP TX_SETMODE0/1 for this texmap (wrap S/T, filters, min/max LOD).
+  bool mode0_valid = false;
+  std::uint32_t mode0 = 0;
+  bool mode1_valid = false;
+  std::uint32_t mode1 = 0;
 };
 
 // packed uniforms, the pipeline key, and the bound texture's guest identity +
@@ -401,8 +498,21 @@ struct DrawPlan {
   // logical-viewport scaling.
   bool viewport_valid = false;
   float viewport[6]{};
+  // Scissor box in logical EFB pixels (x, y, w, h) resolved from BP 0x20/0x21
+  // and the 0x59 offset the way Dolphin does (BPFunctions ScissorResult::Best).
+  // scissor_offset holds the wrapped BP 0x59 (x_off, y_off) of that winning
+  // rect (default 342, 342) for subtracting from the XF viewport origin.
+  // scissor_empty: the registers leave no visible rectangle (draw is skipped).
+  bool scissor_valid = false;
+  bool scissor_empty = false;
+  std::int32_t scissor[4]{};
+  std::int32_t scissor_offset[2]{342, 342};
   bool has_texture = false;
   std::uint32_t tex_address = 0;
+  bool tex_mode0_valid = false; // BP TX_SETMODE0 of the sampled texmap
+  std::uint32_t tex_mode0 = 0;
+  bool tex_mode1_valid = false; // BP TX_SETMODE1 of the sampled texmap
+  std::uint32_t tex_mode1 = 0;
   std::uint32_t tex_size = 0;
   std::uint32_t tex_format = 0;
   std::uint32_t tex_width = 0;
@@ -418,6 +528,11 @@ struct DrawPlan {
   std::uint32_t tlut_entries = 0;
   const void* tlut_data = nullptr;
   std::uint32_t tlut_available = 0;
+  // Identity of everything in the plan but vertices, indices and
+  // vertex_count: consecutive plans with the same nonzero serial differ only in
+  // their geometry (GxCoreSink reuses the previous draw's state for a draw
+  // whose inputs are unchanged). 0 = no identity (a plain build_draw_plan).
+  std::uint32_t state_serial = 0;
   // Multi-texmap (63/Mfin): bit t of texmap_mask set => textures[t] is sampled
   // by an enabled TEV stage. 0 or a single bit keeps the single-texmap fast path
   // (the flat tex_* fields above); >1 bit makes the per-texmap set authoritative.
@@ -456,6 +571,19 @@ struct EfbCopyCommand {
   bool color_update = true;
   bool alpha_update = true;
   bool depth_update = true;
+  // Display copy (format 0xF) only: the XFB the game presents. BP 0x4D stride
+  // in bytes (width = stride/2 pixels) and the vertical scale from BP 0x4E
+  // (with the 0x52 scale_invert bit applied), so the XFB is
+  // stride/2 x (1 + (height-1) * y_scale) pixels (Dolphin BPStructs RenderToXFB).
+  std::uint32_t xfb_stride = 0;
+  float y_scale = 1.0f;
+  // Texture copies only: guest RAM at the destination as the copy runs (the
+  // sink resolves it; null when it does not resolve). The copy result never
+  // reaches guest RAM, so these bytes staying unchanged is what tells a later
+  // bind at this address that the copy is still the texture there; a CPU write
+  // of new texels retires it (gxcore_draw copy_efb_to_texture).
+  const std::uint8_t* dest_data = nullptr;
+  std::uint32_t dest_available = 0;
 };
 
 // --- WGSL generation ----------------------------------------------------------
@@ -468,6 +596,15 @@ struct EfbCopyCommand {
 // group(1)=dynamic uniform, group(2)=texture+sampler.
 std::string generate_wgsl(const ShaderKey& key);
 bool channel_lit_path(const ShaderKey& k, unsigned j);
+// True when the shader reads VertexShaderConstants::normalmatrices (lit draw
+// with per-vertex PNMTXIDX).
+bool uses_normal_matrices(const ShaderKey& k);
+// Bytes of VertexShaderConstants the generated shader reads (a prefix): the
+// upload may stop there.
+std::size_t vertex_constants_size(const ShaderKey& k);
+// Bytes of PixelShaderConstants the generated shader reads (a prefix):
+// non-indirect draws stop before texdims (256 bytes instead of 512).
+std::size_t pixel_constants_size(const ShaderKey& k);
 
 } // namespace gxruntime::gxcore
 

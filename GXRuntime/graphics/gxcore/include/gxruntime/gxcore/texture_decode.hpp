@@ -45,6 +45,11 @@ enum class TlutFormat : std::uint32_t {
 
 bool is_ci_format(std::uint32_t format);
 
+// Byte size of one tiled GX mip level (block-aligned width/height). Returns 0
+// for unknown formats or zero dimensions.
+std::uint32_t texture_level_size(std::uint32_t format, std::uint32_t width,
+                                 std::uint32_t height);
+
 // Decode a direct (non-CI) GX texture to RGBA8. Returns empty on unsupported
 // format or short input. `size` bounds the readable source bytes.
 std::vector<std::uint8_t> decode_texture(std::uint32_t format,

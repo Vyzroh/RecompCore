@@ -1,4 +1,5 @@
 #include <aurora/aurora.h>
+#include <aurora/gfx.h>
 
 #ifdef AURORA_ENABLE_GX
 #include "gfx/common.hpp"
@@ -19,6 +20,8 @@
 #include "window.hpp"
 
 #include <SDL3/SDL_filesystem.h>
+#include <algorithm>
+#include <cmath>
 #include <magic_enum.hpp>
 
 #include "system_info.hpp"
@@ -253,9 +256,16 @@ void end_frame() noexcept {
   auto imguiDrawData = imgui::freeze();
 
   const auto& presentSource = webgpu::present_source();
-  const auto viewport = webgpu::calculate_present_viewport(webgpu::g_graphicsConfig.surfaceConfiguration.width,
-                                                           webgpu::g_graphicsConfig.surfaceConfiguration.height,
-                                                           presentSource.size.width, presentSource.size.height);
+  // The window shows the present crop (the game's XFB, set by gxlive) at its
+  // own aspect; the whole source when no crop is set.
+  const auto presentCrop = webgpu::present_crop();
+  const auto cropExtent = [](uint32_t size, float lo, float hi) {
+    return std::max<uint32_t>(1u, static_cast<uint32_t>(std::lround(static_cast<double>(size) * (hi - lo))));
+  };
+  const auto viewport = webgpu::calculate_present_viewport(
+      webgpu::g_graphicsConfig.surfaceConfiguration.width, webgpu::g_graphicsConfig.surfaceConfiguration.height,
+      cropExtent(presentSource.size.width, presentCrop[0], presentCrop[2]),
+      cropExtent(presentSource.size.height, presentCrop[1], presentCrop[3]));
 
   wgpu::BindGroup rmlBindGroup;
   bool rmlOverlay = false;
@@ -267,7 +277,7 @@ void end_frame() noexcept {
   }
 #endif
 
-  gfx::end_frame([rmlBindGroup = std::move(rmlBindGroup), rmlOverlay, viewport,
+  gfx::end_frame([rmlBindGroup = std::move(rmlBindGroup), rmlOverlay, viewport, presentCrop,
                   imguiDrawData = std::move(imguiDrawData)](wgpu::CommandEncoder& encoder) {
     wgpu::Texture currentTexture;
     wgpu::TextureView currentView;
@@ -292,7 +302,7 @@ void end_frame() noexcept {
       if (rmlBindGroup && !rmlOverlay) {
         presentBindGroup = rmlBindGroup;
       } else {
-        const auto& resampledSource = webgpu::resample_present_source(encoder, viewport);
+        const auto& resampledSource = webgpu::resample_present_source(encoder, viewport, presentCrop);
         presentBindGroup = webgpu::create_copy_bind_group(resampledSource);
       }
       {
@@ -429,6 +439,15 @@ void aurora_shutdown() { aurora::shutdown(); }
 const AuroraEvent* aurora_update() { return aurora::update(); }
 bool aurora_begin_frame() { return aurora::begin_frame(); }
 void aurora_end_frame() { aurora::end_frame(); }
+void aurora_set_present_crop(float u0, float v0, float u1, float v1) {
+#ifdef AURORA_ENABLE_GX
+  const bool valid = u0 >= 0.f && v0 >= 0.f && u1 <= 1.f && v1 <= 1.f && u1 > u0 && v1 > v0;
+  aurora::webgpu::set_present_crop(valid ? aurora::webgpu::PresentCrop{u0, v0, u1, v1}
+                                         : aurora::webgpu::PresentCrop{0.f, 0.f, 1.f, 1.f});
+#else
+  (void)u0, (void)v0, (void)u1, (void)v1;
+#endif
+}
 AuroraBackend aurora_get_backend() { return aurora::g_config.desiredBackend; }
 const AuroraBackend* aurora_get_available_backends(size_t* count) {
   if (count != nullptr) {
